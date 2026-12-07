@@ -144,6 +144,15 @@ Normal capture program (18869 B) = skeleton with:
 
 There is no uncalibrated fallback: without `calibration.bin` capture fails.
 
+**Calibrate with the finger off.** Seen 2026-12-07 (Fedora, fprintd): after a
+calibration that most likely ran with a finger on the sensor, some scans
+returned one fixed image (contrast 58.6) whatever the finger; once enrolled
+it matched with 220+ and a wrong finger was accepted. Recalibrating (move
+`calibration.bin` away) fixed it. `validity_cal_frame_plausible` now rejects
+such frames when calibrating and loading. Standard deviation first frame /
+baseline: untouched 18.8 / 2.1, finger in the second pass 18.7 / 33, finger in
+both passes 23.9 / 4.5; limits 22 / 3.5. One sensor, so the margins are small.
+
 All captures use mode `0x02`: on that setup every `0x23` capture (Windows
 enroll mode) ended aborted (`03 41 03`), although enroll had worked with it
 on 2026-10-20.

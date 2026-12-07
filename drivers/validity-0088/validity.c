@@ -688,7 +688,7 @@ validity_cal_raw_cb (FpiUsbTransfer *transfer,
   gboolean second = fpi_ssm_get_cur_state (ssm) == PREP_S_CAL_RAW2;
   guint8 *dst = second ? self->cal_work->baseline : self->cal_work->frame;
   GError *err = NULL;
-  gdouble mean = 0;
+  gdouble mean = 0, variance = 0;
 
   if (error)
     {
@@ -707,13 +707,13 @@ validity_cal_raw_cb (FpiUsbTransfer *transfer,
       fpi_ssm_mark_failed (ssm, err);
       return;
     }
-  if (!validity_cal_frame_plausible (dst, &mean))
+  if (!validity_cal_frame_plausible (dst, second, &mean, &variance))
     {
       fpi_ssm_mark_failed (ssm,
           g_error_new (G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
-                       "calibration frame %d looks wrong (mean %.1f); keep "
-                       "the sensor clean and untouched and retry",
-                       second ? 2 : 1, mean));
+                       "calibration frame %d looks wrong (mean %.1f, variance "
+                       "%.0f); keep the sensor clean and untouched and retry",
+                       second ? 2 : 1, mean, variance));
       return;
     }
   fp_info ("validity-0088: calibration: frame %d ok (mean %.1f)",

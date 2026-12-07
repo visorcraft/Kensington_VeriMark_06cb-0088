@@ -499,7 +499,8 @@ gboolean validity_cal_frame_from_raw (const guint8 *raw,
                                       gsize         raw_len,
                                       guint8       *frame,
                                       GError      **error);
-gboolean validity_cal_frame_plausible (const guint8 *frame, gdouble *mean_out);
+gboolean validity_cal_frame_plausible (const guint8 *frame, gboolean second,
+                                       gdouble *mean_out, gdouble *variance_out);
 gboolean validity_cal_save (const ValidityCalibration *cal, GError **error);
 gboolean validity_cal_load (ValidityCalibration *cal, GError **error);
 void     validity_cal_dump (const gchar *name, const guint8 *data, gsize len);

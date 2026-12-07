@@ -6,6 +6,15 @@ finger detection and image processing. The program depends on the individual
 sensor, so the driver builds it from a generic skeleton and the sensor's
 calibration. Code: `drivers/validity-0088/validity-capture-builder.c`.
 
+> **Keep the finger off during calibration.** A calibration that includes a
+> finger makes some later scans return one fixed "ghost" image, which can be
+> enrolled and then accepts any finger. The driver rejects a calibration frame
+> whose mean is outside 96–160 or whose standard deviation is above 22 (first
+> frame; 18.8 untouched, 23.9 with a resting finger) or 3.5 (baseline; 2.1
+> untouched, 4.5 resting, 33 touched in the second pass only), both when
+> calibrating and when loading `calibration.bin`, which then is redone. Prints
+> enrolled with a bad calibration must be deleted and enrolled again.
+
 ## Format
 
 ```
