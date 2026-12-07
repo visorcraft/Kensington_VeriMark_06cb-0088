@@ -58,6 +58,9 @@ case $cmd in
             if [ "$out" = - ]; then tail -c +9 "$in"; else tail -c +9 "$in" > "$out"; fi ;;
 esac
 EOF
+# SELinux is off unless a check asks for it (the host may have it on)
+printf '#!/bin/sh\nexit ${FAKE_SELINUX:-1}\n' > "$W/bin/selinuxenabled"
+printf '#!/bin/sh\necho "restorecon $*" >> "%s"\n' "$W/restorecon.log" > "$W/bin/restorecon"
 chmod +x "$W/bin/"*
 
 # a "library" that contains the driver's symbol name, and one that does not
@@ -69,7 +72,9 @@ sed -e "s|^OVERRIDE_DIR=.*|OVERRIDE_DIR=$W/etc/systemd/system/fprintd.service.d|
     -e "s|^CRED_DIR=.*|CRED_DIR=$W/etc/credstore.encrypted|" \
     -e "s|^KEY_FILE=.*|KEY_FILE=$W/var/lib/fprint/validity-0088-pairing/print-key|" \
     -e "s|^PRINT_ROOT=.*|PRINT_ROOT=$W/var/lib/fprint|" \
-    -e "s|\"/proc/\$PID/maps\"|\"$W/proc/\$PID/maps\"|" \
+    -e "s|^PROC=.*|PROC=$W/proc|" \
+    -e "s|^COPY_DIR=.*|COPY_DIR=$W/usr/local/lib64/validity-0088|" \
+    -e "s|^SYSTEM_LIB=.*|SYSTEM_LIB=$W/usr/lib64/libfprint-2.so.2|" \
     -e "s|/run/credentials/|$W/run/credentials/|" \
     "$REPO/packaging/setup-fprintd.sh" > "$W/setup.sh"
 
@@ -107,6 +112,39 @@ FAKE_PID=0 run "$W/build"
 check '[ $RC -ne 0 ] && echo "$OUTPUT" | grep -q "did not load"' "install: library not loaded reported"
 run bogus extra
 check '[ $RC -ne 0 ] && echo "$OUTPUT" | grep -q usage' "usage on wrong arguments"
+
+# --- SELinux: copy bind-mounted over the distro library --------------------
+L="$W/usr/lib64/libfprint-2.so.2.0.0"
+CP="$W/usr/local/lib64/validity-0088/libfprint-2.so.2.0.0"
+B="$W/build/libfprint/libfprint-2.so.2.0.0"
+mkdir -p "$W/usr/lib64" "$W/proc/4242/root$W/usr/lib64" "$W/proc/4242/attr"
+echo distro > "$L"; ln -s libfprint-2.so.2.0.0 "$W/usr/lib64/libfprint-2.so.2"
+echo "7f00 r-xp $L" > "$W/proc/4242/maps.selinux"
+cp "$W/proc/4242/maps" "$W/proc/4242/maps.plain"
+cp "$W/proc/4242/maps.selinux" "$W/proc/4242/maps"
+cp "$B" "$W/proc/4242/root$L"          # what the service sees after the mount
+printf 'system_u:system_r:fprintd_t:s0\0' > "$W/proc/4242/attr/current"
+FAKE_SELINUX=0 run "$W/build"
+check '[ $RC -eq 0 ] && cmp -s "$B" "$CP" && grep -q "^BindReadOnlyPaths=$CP:$L$" "$OV"' \
+      "selinux: library copied and bound over the distro library"
+check '! grep -qE "LD_LIBRARY_PATH|NoNewPrivileges|ExecStart" "$OV"' "selinux: no environment or exec overrides"
+check 'grep -q "restorecon -RF $W/usr/local/lib64/validity-0088" "$W/restorecon.log"' "selinux: copy relabelled"
+check 'echo "$OUTPUT" | grep -q "fprintd_t (confined)"' "selinux: reports the confined domain"
+printf 'system_u:system_r:unconfined_service_t:s0\0' > "$W/proc/4242/attr/current"
+FAKE_SELINUX=0 run "$W/build"
+check 'echo "$OUTPUT" | grep -q "warning: fprintd runs as"' "selinux: warns when unconfined"
+echo distro > "$W/proc/4242/root$L"
+FAKE_SELINUX=0 run "$W/build"
+check '[ $RC -ne 0 ] && echo "$OUTPUT" | grep -q "did not load"' "selinux: distro library still seen -> error"
+run --status
+check 'echo "$OUTPUT" | grep -q "copy of $B"' "status: shows where the copy came from"
+echo newer >> "$B"
+run --status
+check 'echo "$OUTPUT" | grep -q "OUT OF DATE"' "status: rebuilt library reported"
+run --remove
+check '[ $RC -eq 0 ] && [ ! -e "$CP" ] && [ ! -e "$OV" ]' "remove: library copy and drop-in removed"
+cp "$W/proc/4242/maps.plain" "$W/proc/4242/maps"
+run "$W/build"
 
 # --- print key credential ---------------------------------------------------
 head -c 32 /dev/urandom > "$K"

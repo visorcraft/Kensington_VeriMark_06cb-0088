@@ -678,19 +678,36 @@ validity_cal_frame_from_raw (const guint8 *raw,
   return TRUE;
 }
 
-/* Rough sanity check of a frame taken with nothing on the sensor. */
+/* Sanity check of a frame taken with nothing on the sensor: mean around mid
+ * grey and a limited standard deviation. Measured on one sensor, first frame /
+ * baseline (the second pass, @second: the corrected empty sensor):
+ *   untouched                      18.8 / 2.1
+ *   finger during the second pass  18.7 / 33
+ *   finger during both passes      23.9 / 4.5  (the correction hides it)
+ * A finger left in the calibration can make later scans return a "ghost"
+ * print that matches any finger. */
 gboolean
-validity_cal_frame_plausible (const guint8 *frame, gdouble *mean_out)
+validity_cal_frame_plausible (const guint8 *frame, gboolean second,
+                              gdouble *mean_out, gdouble *variance_out)
 {
-  guint64 sum = 0;
+  const gdouble max_sd = second ? 3.5 : 22.0;
+  gdouble sum = 0, sq = 0, mean, variance;
   guint n = 0;
 
   for (guint r = 0; r < VALIDITY_CAL_ROWS; r++)
     for (guint x = VALIDITY_CAL_ROW_HDR; x < VALIDITY_CAL_STRIDE; x++, n++)
-      sum += frame[r * VALIDITY_CAL_STRIDE + x];
+      {
+        guint8 v = frame[r * VALIDITY_CAL_STRIDE + x];
+        sum += v;
+        sq += (gdouble) v * v;
+      }
+  mean = sum / n;
+  variance = sq / n - mean * mean;
   if (mean_out)
-    *mean_out = (gdouble) sum / n;
-  return (gdouble) sum / n > 96.0 && (gdouble) sum / n < 160.0;
+    *mean_out = mean;
+  if (variance_out)
+    *variance_out = variance;
+  return mean > 96.0 && mean < 160.0 && variance <= max_sd * max_sd;
 }
 
 static gchar *
@@ -747,8 +764,17 @@ validity_cal_load (ValidityCalibration *cal, GError **error)
   memcpy (cal->frame, buf + 12 + VALIDITY_CAL_TRIM_LEN, VALIDITY_CAL_FRAME_LEN);
   memcpy (cal->baseline, buf + 12 + VALIDITY_CAL_TRIM_LEN + VALIDITY_CAL_FRAME_LEN,
           VALIDITY_CAL_FRAME_LEN);
-  cal->valid = cal->have_baseline;
-  return cal->valid;
+  if (!cal->have_baseline ||
+      !validity_cal_frame_plausible (cal->frame, FALSE, NULL, NULL) ||
+      !validity_cal_frame_plausible (cal->baseline, TRUE, NULL, NULL))
+    {
+      /* The session prep then calibrates again. */
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                   "%s: calibration unusable (finger on the sensor?)", path);
+      return FALSE;
+    }
+  cal->valid = TRUE;
+  return TRUE;
 }
 
 /* Debug aid: keep raw device replies next to the calibration file. */

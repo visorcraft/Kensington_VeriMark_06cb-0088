@@ -90,14 +90,25 @@ the tail of the preparation is repeated.
 1. **`0x02` + capture program** (18869 bytes for this sensor, built from the
    generic skeleton and the calibration; see
    [capture-program.md](capture-program.md)). The program contains a mode
-   byte: `0x02` ("identify", used for verify, identify and the first enroll
-   tap) or `0x23` ("enroll", later enroll taps).
-2. **Wait for a finger** on interrupt endpoint `0x83`.
+   byte. The driver uses `0x02` ("identify") for every scan, enroll taps
+   included. Windows uses `0x23` ("enroll") from the second enroll tap on;
+   here (2026-12-07, 42 of 42 captures) that mode always ended aborted.
+2. **Wait for a finger** on interrupt endpoint `0x83`. Events of one tap:
+   `00 00 00 00 00` (armed), `02 …` (touch), `03 40 01 00 00` (capture
+   started), then `03 42 04 00 40` (complete). An aborted capture ends
+   with `03 41 03 00 40` instead and nothing follows. Either end event
+   (bit `0x04` of byte 2, or `0x40` of byte 4) leads to step 3.
 3. **`0x51`** (read image): reply of 8082 bytes = 2-byte status + 16-byte
    header + 8064 pixels. Header fields: type 0, payload length 8076, flags 0,
    width 56, height 144, a constant `0x014d` (meaning unknown), 8 bits per
    pixel. With status `0x0007` the reply is only 18 bytes: no image, the
    driver asks for the tap again.
+
+After an aborted capture `0x51` returns 6 bytes (`02 00 00 00 00 00`) and
+the capture program stays stuck: the next `0x02` is rejected with a USB STALL,
+also after `0x04` (capture stop in python-validity). The driver resets the
+device, opens a new TLS session and repeats the session preparation. Between
+enroll taps it waits 1 s so that one touch does not count as several taps.
 
 The pixel stream is **column-major**: 56 columns of 144 samples. The driver
 transposes it into a 56 × 144 row-major image (about 7 × 3 mm of finger).

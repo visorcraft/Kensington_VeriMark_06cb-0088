@@ -688,7 +688,7 @@ validity_cal_raw_cb (FpiUsbTransfer *transfer,
   gboolean second = fpi_ssm_get_cur_state (ssm) == PREP_S_CAL_RAW2;
   guint8 *dst = second ? self->cal_work->baseline : self->cal_work->frame;
   GError *err = NULL;
-  gdouble mean = 0;
+  gdouble mean = 0, variance = 0;
 
   if (error)
     {
@@ -707,13 +707,13 @@ validity_cal_raw_cb (FpiUsbTransfer *transfer,
       fpi_ssm_mark_failed (ssm, err);
       return;
     }
-  if (!validity_cal_frame_plausible (dst, &mean))
+  if (!validity_cal_frame_plausible (dst, second, &mean, &variance))
     {
       fpi_ssm_mark_failed (ssm,
           g_error_new (G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
-                       "calibration frame %d looks wrong (mean %.1f); keep "
-                       "the sensor clean and untouched and retry",
-                       second ? 2 : 1, mean));
+                       "calibration frame %d looks wrong (mean %.1f, variance "
+                       "%.0f); keep the sensor clean and untouched and retry",
+                       second ? 2 : 1, mean, variance));
       return;
     }
   fp_info ("validity-0088: calibration: frame %d ok (mean %.1f)",
@@ -962,6 +962,40 @@ validity_capture_response_cb (FpDevice     *device,
   fpi_ssm_next_state (ssm);
 }
 
+/* An aborted capture (event 03 41 03) leaves the capture program
+ * stuck: the next one is rejected with a USB STALL, and the capture stop
+ * command 0x04 does not help. Bring the sensor up again the way close() and
+ * open() do: USB reset, plaintext init, new TLS session. The caller still has
+ * to run the session prep before the next capture.
+ * A plain "no image" reply (status 0x0007) needs none of this. */
+static gboolean
+validity_restart_after_abort (FpDevice *device, const guint8 *plain,
+                              gsize plain_len, GError **error)
+{
+  FpiDeviceValidity0088 *self = FPI_DEVICE_VALIDITY_0088 (device);
+  GUsbDevice *usb_dev = fpi_device_get_usb_device (device);
+
+  if (plain_len >= 2 && validity_le16 (plain) == VALIDITY_STATUS_NO_IMAGE)
+    return TRUE;
+
+  fp_dbg ("capture aborted; restarting the sensor session");
+  if (!g_usb_device_release_interface (usb_dev, 0, 0, error) ||
+      !g_usb_device_reset (usb_dev, error) ||
+      !g_usb_device_claim_interface (usb_dev, 0, 0, error))
+    return FALSE;
+
+  validity_session_clear_fresh_pair (&self->session);
+  memset (&self->session, 0, sizeof (self->session));
+  self->phase = VALIDITY_PHASE_PLAINTEXT_INIT;
+  if (!validity_send_plaintext_init (device, FALSE, error))
+    return FALSE;
+  self->phase = VALIDITY_PHASE_TLS_HANDSHAKE;
+  if (!validity_tls_handshake (device, error))
+    return FALSE;
+  self->phase = VALIDITY_PHASE_APP_DATA;
+  return TRUE;
+}
+
 /* --- Verify SSM --------------------------------------------------------- */
 
 typedef enum {
@@ -985,8 +1019,18 @@ verify_read_image_cb (FpDevice     *device,
   FpiDeviceValidity0088 *self = FPI_DEVICE_VALIDITY_0088 (device);
   GError *err = validity_no_image_error (plain, plain_len);
 
-  /* READ_IMAGE ends the capture regardless of the result (status 0x0007
-   * means "no image", not "still armed"). */
+  if (err != NULL)
+    {
+      GError *restart_err = NULL;
+
+      if (!validity_restart_after_abort (device, plain, plain_len, &restart_err))
+        {
+          g_clear_error (&err);
+          fpi_ssm_mark_failed (ssm, restart_err);
+          return;
+        }
+    }
+
   self->capture_armed = FALSE;
 
   if (err == NULL)
@@ -1082,8 +1126,8 @@ validity_verify_run_state (FpiSsm   *ssm,
       {
         GError *err = NULL;
         gsize cmd_len;
-        /* VALIDITY0088_VERIFY_MODE=enroll selects capture mode 0x23 (used by
-         * enrollment taps 2..10) instead of 0x02; default is unchanged. */
+        /* VALIDITY0088_VERIFY_MODE=enroll selects the Windows enroll capture
+         * mode 0x23 instead of 0x02 (debugging only). */
         guint8 vmode = (g_strcmp0 (g_getenv ("VALIDITY0088_VERIFY_MODE"),
                                    "enroll") == 0) ?
                        VALIDITY_CAPTURE_MODE_ENROLL :
@@ -1321,19 +1365,28 @@ enroll_read_image_cb (FpDevice     *device,
   FpiDeviceValidity0088 *self = FPI_DEVICE_VALIDITY_0088 (device);
   GError *err = validity_no_image_error (plain, plain_len);
 
-  /* READ_IMAGE ends the capture regardless of the result. */
-  self->capture_armed = FALSE;
-
   if (err != NULL)
     {
+      GError *restart_err = NULL;
+
       fp_dbg ("enroll capture retry: %s", err->message);
+      if (!validity_restart_after_abort (device, plain, plain_len, &restart_err))
+        {
+          g_clear_error (&err);
+          fpi_ssm_mark_failed (ssm, restart_err);
+          return;
+        }
+      self->capture_armed = FALSE;
       fpi_device_enroll_progress (device, self->enroll_completed, NULL, err);
       self->enroll_needs_scan_setup = TRUE;
       if (!enroll_bump_attempts_or_fail (ssm, self))
         return;
-      fpi_ssm_jump_to_state (ssm, ENROLL_S_STAGE_BEGIN);
+      /* the session prep includes the scan setup */
+      fpi_ssm_jump_to_state (ssm, ENROLL_S_SESSION_PREP);
       return;
     }
+
+  self->capture_armed = FALSE;
 
   if (!validity_store_template (self->captured_tpl, plain, &err))
     {
@@ -1383,10 +1436,10 @@ validity_enroll_run_state (FpiSsm   *ssm,
         g_autofree guint8 *cmd =
             validity_build_enroll_capture_command (
                 device,
-                /* Windows sends mode 0x02 (identify) for the first capture of
-                 * an enrollment and 0x23 (enroll) for every later one. */
-                (self->enroll_completed == 0 && self->enroll_attempts == 0) ?
-                    VALIDITY_CAPTURE_MODE_IDENTIFY : VALIDITY_CAPTURE_MODE_ENROLL,
+                /* Windows uses mode 0x23 (enroll) after the first tap. On
+                 * the sensor tested here every 0x23 capture ended aborted
+                 * (03 41 03); matching is done on the host, from 0x02 scans. */
+                VALIDITY_CAPTURE_MODE_IDENTIFY,
                 &cmd_len, &err);
         if (cmd == NULL) { fpi_ssm_mark_failed (ssm, err); return; }
         fp_dbg ("enroll stage %d/%d: send capture program",
@@ -1462,7 +1515,9 @@ validity_enroll_run_state (FpiSsm   *ssm,
         self->enroll_needs_scan_setup = TRUE;
 
         if (self->enroll_completed < VALIDITY_MAX_ENROLL_STAGES)
-          fpi_ssm_jump_to_state (ssm, ENROLL_S_STAGE_BEGIN);
+          /* Time to lift, so one touch does not count as several taps. */
+          fpi_ssm_jump_to_state_delayed (ssm, ENROLL_S_STAGE_BEGIN,
+                                         VALIDITY_ENROLL_LIFT_DELAY_MS);
         else
           {
             GError *err = NULL;

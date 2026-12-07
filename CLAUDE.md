@@ -84,8 +84,11 @@ Testing needs a person to touch the sensor; ask before each tap sequence.
 fprintd uses the build through a systemd drop-in
 (`/etc/systemd/system/fprintd.service.d/override.conf`) that sets
 `LD_LIBRARY_PATH` and bind-mounts the build directory (see
-`packaging/setup-fprintd.sh`, `--remove` to undo). PAM:
-`pam-auth-update --enable fprintd`.
+`packaging/setup-fprintd.sh`, `--remove` to undo). With SELinux (Fedora) the
+script instead copies the library to `/usr/local/lib64/validity-0088` and
+binds it over the distro libfprint inside fprintd; rerun it after a rebuild.
+PAM: `pam-auth-update --enable fprintd` (Fedora:
+`authselect enable-feature with-fingerprint`).
 
 ## Storage
 
@@ -143,6 +146,19 @@ Normal capture program (18869 B) = skeleton with:
 - `0x48`: baseline frame verbatim after the 4-byte prefix.
 
 There is no uncalibrated fallback: without `calibration.bin` capture fails.
+
+**Calibrate with the finger off.** Seen 2026-12-07 (Fedora, fprintd): after a
+calibration that most likely ran with a finger on the sensor, some scans
+returned one fixed image (contrast 58.6) whatever the finger; once enrolled
+it matched with 220+ and a wrong finger was accepted. Recalibrating (move
+`calibration.bin` away) fixed it. `validity_cal_frame_plausible` now rejects
+such frames when calibrating and loading. Standard deviation first frame /
+baseline: untouched 18.8 / 2.1, finger in the second pass 18.7 / 33, finger in
+both passes 23.9 / 4.5; limits 22 / 3.5. One sensor, so the margins are small.
+
+All captures use mode `0x02`: on that setup every `0x23` capture (Windows
+enroll mode) ended aborted (`03 41 03`), although enroll had worked with it
+on 2026-10-20.
 
 Verified: built from the Windows calibration data, the program is identical to
 the Windows one (18869 B); on Linux the trim matched Windows byte for byte and

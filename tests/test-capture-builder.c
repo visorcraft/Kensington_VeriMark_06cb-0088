@@ -79,6 +79,32 @@ build_hash (const ValidityCalibration *cal, ValidityCalProgram kind, gsize *len)
   return g_compute_checksum_for_data (G_CHECKSUM_SHA256, p, *len);
 }
 
+/* flat frame of mid grey with alternating +-amp */
+static void
+fill_frame (guint8 *frame, gint amp)
+{
+  for (gsize i = 0; i < VALIDITY_CAL_FRAME_LEN; i++)
+    frame[i] = (guint8) (128 + ((i & 1) ? amp : -amp));
+}
+
+static void
+test_frame_check (void)
+{
+  static guint8 frame[VALIDITY_CAL_FRAME_LEN];
+
+  fill_frame (frame, 2);
+  CHECK (validity_cal_frame_plausible (frame, TRUE, NULL, NULL), "flat baseline accepted");
+  fill_frame (frame, 33);
+  CHECK (!validity_cal_frame_plausible (frame, TRUE, NULL, NULL), "baseline with a finger refused");
+  CHECK (!validity_cal_frame_plausible (frame, FALSE, NULL, NULL), "first frame with a finger refused");
+  fill_frame (frame, 5);
+  CHECK (!validity_cal_frame_plausible (frame, TRUE, NULL, NULL), "baseline with a finger in both passes refused");
+  fill_frame (frame, 19);
+  CHECK (validity_cal_frame_plausible (frame, FALSE, NULL, NULL), "first frame with fixed pattern accepted");
+  fill_frame (frame, 24);
+  CHECK (!validity_cal_frame_plausible (frame, FALSE, NULL, NULL), "first frame with a resting finger refused");
+}
+
 int
 main (int argc, char **argv)
 {
@@ -112,6 +138,8 @@ main (int argc, char **argv)
   if (print_golden)
     return 0;
 
+  test_frame_check ();
+
   /* a trim that needs more bits than the skeleton's transform record holds */
   {
     gsize len = 0;
@@ -136,6 +164,13 @@ main (int argc, char **argv)
     ValidityCalibration back;
 
     synth_calibration (&cal, 2, 25);
+    {
+      g_autoptr(GError) bad = NULL;
+      fill_frame (cal.baseline, 33);
+      validity_cal_save (&cal, NULL);
+      CHECK (!validity_cal_load (&back, &bad) && bad, "calibration.bin with a finger in it refused");
+    }
+    fill_frame (cal.baseline, 2);
     CHECK (validity_cal_save (&cal, &e), "calibration.bin written");
     CHECK (validity_cal_load (&back, &e) && memcmp (back.trim, cal.trim, sizeof cal.trim) == 0 &&
            memcmp (back.frame, cal.frame, sizeof cal.frame) == 0 &&

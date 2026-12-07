@@ -75,6 +75,8 @@ validity_put_le32 (guint8 *p, guint32 v)
 #define VALIDITY_EP_INT_IN        (0x83 | FPI_USB_ENDPOINT_IN)
 #define VALIDITY_EP_INT_IN_ALT    (0x84 | FPI_USB_ENDPOINT_IN)
 
+#define VALIDITY_STATUS_NO_IMAGE      0x0007
+#define VALIDITY_ENROLL_LIFT_DELAY_MS   1000
 #define VALIDITY_USB_SEND_TIMEOUT       5000
 #define VALIDITY_USB_RECV_TIMEOUT       5000
 #define VALIDITY_USB_INTERRUPT_TIMEOUT 60000
@@ -497,7 +499,8 @@ gboolean validity_cal_frame_from_raw (const guint8 *raw,
                                       gsize         raw_len,
                                       guint8       *frame,
                                       GError      **error);
-gboolean validity_cal_frame_plausible (const guint8 *frame, gdouble *mean_out);
+gboolean validity_cal_frame_plausible (const guint8 *frame, gboolean second,
+                                       gdouble *mean_out, gdouble *variance_out);
 gboolean validity_cal_save (const ValidityCalibration *cal, GError **error);
 gboolean validity_cal_load (ValidityCalibration *cal, GError **error);
 void     validity_cal_dump (const gchar *name, const guint8 *data, gsize len);
@@ -587,6 +590,18 @@ void validity_ssm_exchange (FpiSsm              *ssm,
                             gboolean             check_status,
                             ValidityAsyncRecvCb  cb,
                             gpointer             cb_data);
+
+/* TRUE if the interrupt event ends a capture. A good tap ends with
+ * 03 42 04 00 40. An aborted capture ends with 03 41 03 00 40: bit
+ * 0x04 is not set and no further event follows, but READ_IMAGE must still be
+ * sent (it reports "no image", which becomes a retry). */
+static inline gboolean
+validity_event_ends_capture (const guint8 *event, gsize len)
+{
+  if (len < 3 || event[0] != 0x03)
+    return FALSE;
+  return (event[2] & 0x04) != 0 || (len >= 5 && (event[4] & 0x40) != 0);
+}
 
 /* Wait on EP 0x83 for a finger event, reporting finger status; advances
  * @ssm once the tap is complete. Cancelled by the interrupt cancellable. */

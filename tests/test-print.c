@@ -343,9 +343,28 @@ test_formats (void)
   CHECK (loaded == NULL && e != NULL, "print update: unreadable print refused with an error");
 }
 
+/* interrupt events as logged from the sensor */
+static void
+test_capture_events (void)
+{
+  static const guint8 armed[]   = { 0x00, 0x00, 0x00, 0x00, 0x00 };
+  static const guint8 touch[]   = { 0x02, 0x00, 0x40, 0x10, 0x00 };
+  static const guint8 started[] = { 0x03, 0x40, 0x01, 0x00, 0x00 };
+  static const guint8 done[]    = { 0x03, 0x42, 0x04, 0x00, 0x40 };
+  static const guint8 aborted[] = { 0x03, 0x41, 0x03, 0x00, 0x40 };
+
+  CHECK (!validity_event_ends_capture (armed, 5), "event: armed does not end a capture");
+  CHECK (!validity_event_ends_capture (touch, 5), "event: touch does not end a capture");
+  CHECK (!validity_event_ends_capture (started, 5), "event: start does not end a capture");
+  CHECK (validity_event_ends_capture (done, 5), "event: complete tap ends the capture");
+  CHECK (validity_event_ends_capture (aborted, 5), "event: aborted tap ends the capture");
+  CHECK (!validity_event_ends_capture (done, 2), "event: short event ignored");
+}
+
 int
 main (void)
 {
+  test_capture_events ();
   test_encryption ();
   test_print_data_fallback ();
   test_formats ();
