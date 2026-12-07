@@ -962,6 +962,40 @@ validity_capture_response_cb (FpDevice     *device,
   fpi_ssm_next_state (ssm);
 }
 
+/* An aborted capture (event 03 41 03) leaves the capture program
+ * stuck: the next one is rejected with a USB STALL, and the capture stop
+ * command 0x04 does not help. Bring the sensor up again the way close() and
+ * open() do: USB reset, plaintext init, new TLS session. The caller still has
+ * to run the session prep before the next capture.
+ * A plain "no image" reply (status 0x0007) needs none of this. */
+static gboolean
+validity_restart_after_abort (FpDevice *device, const guint8 *plain,
+                              gsize plain_len, GError **error)
+{
+  FpiDeviceValidity0088 *self = FPI_DEVICE_VALIDITY_0088 (device);
+  GUsbDevice *usb_dev = fpi_device_get_usb_device (device);
+
+  if (plain_len >= 2 && validity_le16 (plain) == VALIDITY_STATUS_NO_IMAGE)
+    return TRUE;
+
+  fp_dbg ("capture aborted; restarting the sensor session");
+  if (!g_usb_device_release_interface (usb_dev, 0, 0, error) ||
+      !g_usb_device_reset (usb_dev, error) ||
+      !g_usb_device_claim_interface (usb_dev, 0, 0, error))
+    return FALSE;
+
+  validity_session_clear_fresh_pair (&self->session);
+  memset (&self->session, 0, sizeof (self->session));
+  self->phase = VALIDITY_PHASE_PLAINTEXT_INIT;
+  if (!validity_send_plaintext_init (device, FALSE, error))
+    return FALSE;
+  self->phase = VALIDITY_PHASE_TLS_HANDSHAKE;
+  if (!validity_tls_handshake (device, error))
+    return FALSE;
+  self->phase = VALIDITY_PHASE_APP_DATA;
+  return TRUE;
+}
+
 /* --- Verify SSM --------------------------------------------------------- */
 
 typedef enum {
@@ -985,8 +1019,18 @@ verify_read_image_cb (FpDevice     *device,
   FpiDeviceValidity0088 *self = FPI_DEVICE_VALIDITY_0088 (device);
   GError *err = validity_no_image_error (plain, plain_len);
 
-  /* READ_IMAGE ends the capture regardless of the result (status 0x0007
-   * means "no image", not "still armed"). */
+  if (err != NULL)
+    {
+      GError *restart_err = NULL;
+
+      if (!validity_restart_after_abort (device, plain, plain_len, &restart_err))
+        {
+          g_clear_error (&err);
+          fpi_ssm_mark_failed (ssm, restart_err);
+          return;
+        }
+    }
+
   self->capture_armed = FALSE;
 
   if (err == NULL)
@@ -1321,19 +1365,28 @@ enroll_read_image_cb (FpDevice     *device,
   FpiDeviceValidity0088 *self = FPI_DEVICE_VALIDITY_0088 (device);
   GError *err = validity_no_image_error (plain, plain_len);
 
-  /* READ_IMAGE ends the capture regardless of the result. */
-  self->capture_armed = FALSE;
-
   if (err != NULL)
     {
+      GError *restart_err = NULL;
+
       fp_dbg ("enroll capture retry: %s", err->message);
+      if (!validity_restart_after_abort (device, plain, plain_len, &restart_err))
+        {
+          g_clear_error (&err);
+          fpi_ssm_mark_failed (ssm, restart_err);
+          return;
+        }
+      self->capture_armed = FALSE;
       fpi_device_enroll_progress (device, self->enroll_completed, NULL, err);
       self->enroll_needs_scan_setup = TRUE;
       if (!enroll_bump_attempts_or_fail (ssm, self))
         return;
-      fpi_ssm_jump_to_state (ssm, ENROLL_S_STAGE_BEGIN);
+      /* the session prep includes the scan setup */
+      fpi_ssm_jump_to_state (ssm, ENROLL_S_SESSION_PREP);
       return;
     }
+
+  self->capture_armed = FALSE;
 
   if (!validity_store_template (self->captured_tpl, plain, &err))
     {

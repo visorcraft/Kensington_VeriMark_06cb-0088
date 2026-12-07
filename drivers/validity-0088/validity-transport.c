@@ -438,7 +438,7 @@ validity_async_interrupt_cb (FpiUsbTransfer *transfer,
   if (event_len >= 1 && event[0] == 0x02)
     fpi_device_report_finger_status (device, FP_FINGER_STATUS_PRESENT);
 
-  if (event_len >= 3 && event[0] == 0x03 && (event[2] & 0x04))
+  if (validity_event_ends_capture (event, event_len))
     {
       fpi_device_report_finger_status (device, FP_FINGER_STATUS_PRESENT);
       fpi_ssm_next_state (ssm);
