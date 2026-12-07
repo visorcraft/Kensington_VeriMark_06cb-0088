@@ -84,8 +84,11 @@ Testing needs a person to touch the sensor; ask before each tap sequence.
 fprintd uses the build through a systemd drop-in
 (`/etc/systemd/system/fprintd.service.d/override.conf`) that sets
 `LD_LIBRARY_PATH` and bind-mounts the build directory (see
-`packaging/setup-fprintd.sh`, `--remove` to undo). PAM:
-`pam-auth-update --enable fprintd`.
+`packaging/setup-fprintd.sh`, `--remove` to undo). With SELinux (Fedora) the
+script instead copies the library to `/usr/local/lib64/validity-0088` and
+binds it over the distro libfprint inside fprintd; rerun it after a rebuild.
+PAM: `pam-auth-update --enable fprintd` (Fedora:
+`authselect enable-feature with-fingerprint`).
 
 ## Storage
 
