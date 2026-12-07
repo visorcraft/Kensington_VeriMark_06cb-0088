@@ -20,7 +20,7 @@ libfprint examples on the command line.
 | Variable | Effect |
 |---|---|
 | `VALIDITY0088_DUMP_SCANS=<dir>` | Save every accepted scan (enroll, verify, identify) as a 56 × 144 PGM image `<time>-<action>-f<finger>.pgm`, for [evaluation.md](evaluation.md). These are images of your fingerprints: keep them private and delete them when done. |
-| `VALIDITY0088_VERIFY_MODE=enroll` | Capture verify scans with capture mode `0x23` (as enroll taps) instead of `0x02`. |
+| `VALIDITY0088_VERIFY_MODE=enroll` | Capture verify scans with capture mode `0x23` (Windows enroll mode) instead of `0x02`. On the sensor tested on 2026-12-07 these captures always ended aborted. |
 
 ## Pairing and recovery
 

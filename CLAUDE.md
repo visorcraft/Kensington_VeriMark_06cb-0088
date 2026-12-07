@@ -144,6 +144,10 @@ Normal capture program (18869 B) = skeleton with:
 
 There is no uncalibrated fallback: without `calibration.bin` capture fails.
 
+All captures use mode `0x02`: on that setup every `0x23` capture (Windows
+enroll mode) ended aborted (`03 41 03`), although enroll had worked with it
+on 2026-10-20.
+
 Verified: built from the Windows calibration data, the program is identical to
 the Windows one (18869 B); on Linux the trim matched Windows byte for byte and
 the frame matched within sensor noise.

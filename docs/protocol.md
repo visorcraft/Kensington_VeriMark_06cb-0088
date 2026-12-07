@@ -90,8 +90,9 @@ the tail of the preparation is repeated.
 1. **`0x02` + capture program** (18869 bytes for this sensor, built from the
    generic skeleton and the calibration; see
    [capture-program.md](capture-program.md)). The program contains a mode
-   byte: `0x02` ("identify", used for verify, identify and the first enroll
-   tap) or `0x23` ("enroll", later enroll taps).
+   byte. The driver uses `0x02` ("identify") for every scan, enroll taps
+   included. Windows uses `0x23` ("enroll") from the second enroll tap on;
+   here (2026-12-07, 42 of 42 captures) that mode always ended aborted.
 2. **Wait for a finger** on interrupt endpoint `0x83`.
 3. **`0x51`** (read image): reply of 8082 bytes = 2-byte status + 16-byte
    header + 8064 pixels. Header fields: type 0, payload length 8076, flags 0,

@@ -1082,8 +1082,8 @@ validity_verify_run_state (FpiSsm   *ssm,
       {
         GError *err = NULL;
         gsize cmd_len;
-        /* VALIDITY0088_VERIFY_MODE=enroll selects capture mode 0x23 (used by
-         * enrollment taps 2..10) instead of 0x02; default is unchanged. */
+        /* VALIDITY0088_VERIFY_MODE=enroll selects the Windows enroll capture
+         * mode 0x23 instead of 0x02 (debugging only). */
         guint8 vmode = (g_strcmp0 (g_getenv ("VALIDITY0088_VERIFY_MODE"),
                                    "enroll") == 0) ?
                        VALIDITY_CAPTURE_MODE_ENROLL :
@@ -1383,10 +1383,10 @@ validity_enroll_run_state (FpiSsm   *ssm,
         g_autofree guint8 *cmd =
             validity_build_enroll_capture_command (
                 device,
-                /* Windows sends mode 0x02 (identify) for the first capture of
-                 * an enrollment and 0x23 (enroll) for every later one. */
-                (self->enroll_completed == 0 && self->enroll_attempts == 0) ?
-                    VALIDITY_CAPTURE_MODE_IDENTIFY : VALIDITY_CAPTURE_MODE_ENROLL,
+                /* Windows uses mode 0x23 (enroll) after the first tap. On
+                 * the sensor tested here every 0x23 capture ended aborted
+                 * (03 41 03); matching is done on the host, from 0x02 scans. */
+                VALIDITY_CAPTURE_MODE_IDENTIFY,
                 &cmd_len, &err);
         if (cmd == NULL) { fpi_ssm_mark_failed (ssm, err); return; }
         fp_dbg ("enroll stage %d/%d: send capture program",
