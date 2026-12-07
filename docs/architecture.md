@@ -47,7 +47,8 @@ final report differ (`fpi_device_get_current_action`).
 ### Enroll
 
 10 stages (`VALIDITY_MAX_ENROLL_STAGES`). Every capture uses mode
-`0x02`, like verify (see [protocol.md](protocol.md)). A tap without an
+`0x02`, like verify (see [protocol.md](protocol.md)), with a 1 s pause after
+each accepted tap. A tap without an
 image or without enough ridge contrast is reported as a retry and does not
 count. When libfprint passes an existing print as template (print update),
 its taps are kept and the new ones added, up to 30 taps.

@@ -107,7 +107,8 @@ the tail of the preparation is repeated.
 After an aborted capture `0x51` returns 6 bytes (`02 00 00 00 00 00`) and
 the capture program stays stuck: the next `0x02` is rejected with a USB STALL,
 also after `0x04` (capture stop in python-validity). The driver resets the
-device, opens a new TLS session and repeats the session preparation.
+device, opens a new TLS session and repeats the session preparation. Between
+enroll taps it waits 1 s so that one touch does not count as several taps.
 
 The pixel stream is **column-major**: 56 columns of 144 samples. The driver
 transposes it into a 56 × 144 row-major image (about 7 × 3 mm of finger).

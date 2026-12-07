@@ -1515,7 +1515,9 @@ validity_enroll_run_state (FpiSsm   *ssm,
         self->enroll_needs_scan_setup = TRUE;
 
         if (self->enroll_completed < VALIDITY_MAX_ENROLL_STAGES)
-          fpi_ssm_jump_to_state (ssm, ENROLL_S_STAGE_BEGIN);
+          /* Time to lift, so one touch does not count as several taps. */
+          fpi_ssm_jump_to_state_delayed (ssm, ENROLL_S_STAGE_BEGIN,
+                                         VALIDITY_ENROLL_LIFT_DELAY_MS);
         else
           {
             GError *err = NULL;
