@@ -435,24 +435,38 @@ vcal_build_line_update (GByteArray   *out,
   return TRUE;
 }
 
-/* 0x43 "Line Update Transform": [u32][56 B column map][trim x2][rest]. */
+/* FUN_18009a690 writes one 4-byte descriptor per non-frame 0x30 entry,
+ * immediately followed by its data. Only the complete 0x43 is padded.
+ * The skeleton has a column map, two 5-bit placeholders and three
+ * data-less descriptors. Keep those descriptors, discard the old padding. */
 static gboolean
-vcal_patch_transform (guint8 *payload, guint16 len, const guint8 *trim,
-                      GError **error)
+vcal_build_transform (GByteArray *out, const guint8 *payload, guint16 len,
+                      const guint8 *trim, GError **error)
 {
+  const guint prefix = 4 + VALIDITY_CAL_ROWS;
+  const guint tail = prefix + 2 * (4 + VALIDITY_CAL_TRIM_LEN * 5 / 8);
+  const guint tail_len = 3 * 4;
   g_autoptr(GByteArray) packed = vcal_pack_trim (trim);
-  gsize pos = 4 + VALIDITY_CAL_ROWS;
+  guint size = prefix + 2 * packed->len + tail_len;
+  guint pad = (4 - size % 4) % 4;
+  guint8 hdr[4];
+  static const guint8 zeros[3] = { 0 };
 
-  if (pos + 2 * packed->len > len ||
-      (payload[pos] & 7) != (packed->data[0] & 7))
+  if (len != tail + tail_len + 2 || payload[prefix] != 0x0c)
     {
-      g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
-                   "trim needs %u bits; template 0x43 layout differs",
-                   (packed->data[0] & 7) + 1u);
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                   "unexpected template 0x43 layout");
       return FALSE;
     }
-  memcpy (payload + pos, packed->data, packed->len);
-  memcpy (payload + pos + packed->len, packed->data, packed->len);
+
+  validity_put_le16 (hdr, 0x43);
+  validity_put_le16 (hdr + 2, (guint16) (size + pad));
+  g_byte_array_append (out, hdr, 4);
+  g_byte_array_append (out, payload, prefix);
+  g_byte_array_append (out, packed->data, packed->len);
+  g_byte_array_append (out, packed->data, packed->len);
+  g_byte_array_append (out, payload + tail, tail_len);
+  g_byte_array_append (out, zeros, pad);
   return TRUE;
 }
 
@@ -538,19 +552,22 @@ validity_cal_build_program (const guint8              *tmpl,
           continue;
         }
 
+      if (r->type == 0x43)
+        {
+          if (!vcal_build_transform (body, src + 4, r->len, cal->trim, error))
+            return NULL;
+          continue;
+        }
+
       g_byte_array_append (body, src, 4 + r->len);
       if (r->type == 0x34 && r->len >= VCAL_TS_LEN)
         vcal_fill_timeslot (body->data + at + 4, frame);
-      else if (r->type == 0x43 &&
-               !vcal_patch_transform (body->data + at + 4, r->len, cal->trim, error))
-        return NULL;
     }
 
   if (cal_prog)
     for (guint t = 0; t < G_N_ELEMENTS (cal_tail); t++)
       {
         const VcalRec *r = vcal_find (recs, cal_tail[t]);
-        gsize at = body->len;
         if (r == NULL)
           continue;
         if (r->type == 0x30)
@@ -560,10 +577,13 @@ validity_cal_build_program (const guint8              *tmpl,
               return NULL;
             continue;
           }
+        if (r->type == 0x43)
+          {
+            if (!vcal_build_transform (body, tmpl + r->off + 4, r->len, cal->trim, error))
+              return NULL;
+            continue;
+          }
         g_byte_array_append (body, tmpl + r->off, 4 + r->len);
-        if (r->type == 0x43 &&
-            !vcal_patch_transform (body->data + at + 4, r->len, cal->trim, error))
-          return NULL;
       }
 
   return vcal_finish (body, cal_prog ? VALIDITY_CAL_RAW_LINES : 0, out_len);

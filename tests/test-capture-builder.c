@@ -47,8 +47,7 @@ xs (guint32 *s)
   return *s;
 }
 
-/* A plausible calibration: trim spanning 5 bits (as the skeleton's transform
- * record expects), frame and baseline around mid grey. */
+/* Synthetic trim with a known range, frame and baseline around mid grey. */
 static void
 synth_calibration (ValidityCalibration *cal, guint32 seed, gint trim_spread)
 {
@@ -77,6 +76,55 @@ build_hash (const ValidityCalibration *cal, ValidityCalProgram kind, gsize *len)
   if (p == NULL)
     return NULL;
   return g_compute_checksum_for_data (G_CHECKSUM_SHA256, p, *len);
+}
+
+/* Walk the wire records and independently unpack both copies. */
+static gboolean
+check_transform (const guint8 *cmd, gsize len, const guint8 *trim,
+                 guint bits, guint size, gboolean capture)
+{
+  static const guint8 tail[12] = { [9] = 0x0c };
+  guint copy = 4 + 7 * bits;
+
+  for (gsize off = 5; off + 4 <= len; )
+    {
+      guint type = validity_le16 (cmd + off);
+      guint n = validity_le16 (cmd + off + 2);
+      const guint8 *p = cmd + off + 4;
+
+      off += 4 + n;
+      if (off > len)
+        return FALSE;
+      if (type != 0x43)
+        continue;
+      if (n != size || n < 60 + 2 * copy + sizeof tail)
+        return FALSE;
+      for (guint j = 0; j < 2; j++)
+        {
+          const guint8 *q = p + 60 + j * copy;
+          if (q[0] != 8 + bits - 1 || q[1] != 110 || q[2] || q[3])
+            return FALSE;
+          for (guint i = 0; i < VALIDITY_CAL_TRIM_LEN; i++)
+            {
+              guint pos = i * bits;
+              guint value = q[4 + pos / 8];
+              if (pos % 8 + bits > 8)
+                value |= (guint) q[5 + pos / 8] << 8;
+              if (q[1] + ((value >> (pos % 8)) & ((1u << bits) - 1)) != trim[i])
+                return FALSE;
+            }
+        }
+      if (memcmp (p + 60 + 2 * copy, tail, sizeof tail) != 0)
+        return FALSE;
+      for (guint i = 60 + 2 * copy + sizeof tail; i < n; i++)
+        if (p[i] != 0)
+          return FALSE;
+      if (!capture)
+        return off == len;
+      return off + 4 <= len && validity_le16 (cmd + off) == 0x48 &&
+             off + 4 + validity_le16 (cmd + off + 2) == len;
+    }
+  return FALSE;
 }
 
 int
@@ -112,14 +160,25 @@ main (int argc, char **argv)
   if (print_golden)
     return 0;
 
-  /* a trim that needs more bits than the skeleton's transform record holds */
-  {
-    gsize len = 0;
-    g_autofree gchar *h = NULL;
-    synth_calibration (&cal, 9, 60);
-    h = build_hash (&cal, VALIDITY_CAL_PROG_CAPTURE, &len);
-    CHECK (h == NULL, "trim needing 6 bits is refused instead of producing a broken program");
-  }
+  /* Exercise both sides of the 5/6-bit boundary and a shorter record. */
+  static const struct { guint spread, bits, size; } cases[] = {
+    { 15, 4, 136 }, { 31, 5, 152 }, { 32, 6, 164 }, { 63, 6, 164 }, { 64, 7, 180 }
+  };
+  for (guint i = 0; i < G_N_ELEMENTS (cases); i++)
+    {
+      synth_calibration (&cal, 9, cases[i].spread);
+      for (guint k = 0; k < G_N_ELEMENTS (kinds); k++)
+        {
+          gsize len = 0;
+          g_autoptr(GError) e = NULL;
+          g_autofree guint8 *cmd = validity_cal_build_from_template (&cal, kinds[k], &len, &e);
+          CHECK (cmd && len == lens[k] - 152 + cases[i].size &&
+                 check_transform (cmd, len, cal.trim, cases[i].bits, cases[i].size,
+                                  kinds[k] == VALIDITY_CAL_PROG_CAPTURE),
+                 "spread %u, program %u: %zu B, %u-bit trim and intact transform tail",
+                 cases[i].spread, k, len, cases[i].bits);
+        }
+    }
 
   /* validity_capture_build: no calibration -> error, then from calibration.bin */
   {

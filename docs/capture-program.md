@@ -68,21 +68,30 @@ capture program the driver builds is byte-identical to the one Windows sends.
 ## The skeleton and what calibration fills in
 
 The source contains a 2005-byte skeleton of the program. Its sensor-specific
-parts are blank; with a calibration the program is 18869 bytes:
+parts are blank; with 5-bit trim the program is 18869 bytes:
 
 | Record | In the skeleton | Filled from the calibration |
 |---|---|---|
 | `0x34` Timeslot_Table_2D (536 B) | first 144 B zero | `clamp((px − 128) · 10 / 4)` from frame rows 18, 28, 38 (value 5 → 4) |
 | `0x30` Line_Update | only the 6 non-frame entries | 36 entries `0xffffffff / 0x85000000 \| 4g`, each 56 rows × 4 pixels of the scaled frame |
-| `0x43` Line_Update_Transform (152 B) | 56-byte column map; trim area zero except its bit-width byte | factory trim, bit-packed twice (`[(bits−1)\|8, min, 0, 0]` + LSB-first fields) |
+| `0x43` Line_Update_Transform (variable) | 56-byte column map; trim area zero except its bit-width byte | factory trim, bit-packed twice (`[(bits−1)\|8, min, 0, 0]` + LSB-first fields) |
 | `0x48` Baseline_Frame | 4-byte prefix only | 8512-byte baseline frame after the prefix |
 | `0x2e` Image_Reconstruction | — | byte at offset `0x6d5` of the program = capture mode (`0x02` / `0x23`) |
+
+The six non-frame entries in `0x30` each have a 4-byte descriptor in
+`0x43` immediately followed by any data (Windows `FUN_18009a690`). The
+column map uses 4 + 56 bytes. Each trim copy uses 4 + 7 × bit width bytes.
+The last three descriptors use 12 bytes, including `0x0c` in the tenth
+byte. Round the total up to a multiple of four only after those descriptors.
+For 5-bit trim the payload is 150 bytes plus two padding bytes. For 6-bit
+trim it is 164 bytes with no padding, and the marker moves from offset 147
+to 161. The expected program sizes are then 1929, 10281 and 18881 bytes.
 
 Everything else (register setup, timing, scan configuration) is the same on
 every 06cb:0088. There is no fallback: without a calibration the driver does
 not capture.
 
-Checked: built from the Windows calibration data of a device, the program is
+Checked with 5-bit trim: built from the Windows calibration data of a device, the program is
 byte-identical to what the Windows driver sends; built from random
 calibrations, the old full template and the skeleton give identical
 programs.
