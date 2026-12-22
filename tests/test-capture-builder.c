@@ -15,6 +15,25 @@
 
 #include <stdio.h>
 
+/* Command-entry-point tests run without a device or pairing cache. */
+ValiditySession *
+validity_device_get_session (FpDevice *dev)
+{
+  g_assert_not_reached ();
+}
+
+gboolean
+validity_pairing_has_enroll_hostpart_blob (void)
+{
+  return FALSE;
+}
+
+guint8 *
+validity_pairing_load_enroll_hostpart_blob (gsize *out_len, GError **error)
+{
+  g_assert_not_reached ();
+}
+
 static gint failures;
 
 #define CHECK(cond, ...) G_STMT_START {                       \
@@ -278,6 +297,69 @@ main (int argc, char **argv)
            "ranges wider than 33 rejected without changing values");
     g_clear_error (&e);
     g_unsetenv ("VALIDITY0088_EXPERIMENTAL_TRIM5");
+  }
+
+  /* Exercise the actual diagnostic override entry point with lossless
+   * synthetic capture programs for every possible trim width. */
+  {
+    g_autofree gchar *path = g_build_filename (dir, "replay.bin", NULL);
+    g_setenv ("VALIDITY0088_ENROLL_CAPTURE_CMD", path, TRUE);
+    for (guint bits = 1; bits <= 8; bits++)
+      {
+        gsize len = 0, replay_len = 0;
+        g_autoptr(GError) e = NULL;
+        synth_calibration (&cal, 11, 0);
+        memset (cal.trim, 0, sizeof cal.trim);
+        cal.trim[1] = (1u << bits) - 1;
+        g_autofree guint8 *cmd = validity_cal_build_from_template (
+            &cal, VALIDITY_CAL_PROG_CAPTURE, &len, &e);
+        CHECK (cmd && g_file_set_contents (path, (const gchar *) cmd, len, NULL),
+               "write %u-bit capture fixture", bits);
+        g_autofree guint8 *replay = validity_build_enroll_capture_command (
+            NULL, VALIDITY_CAPTURE_MODE_ENROLL, &replay_len, &e);
+        CHECK (cmd && replay && replay_len == len && memcmp (replay, cmd, len) == 0,
+               "%u-bit capture replay is byte-identical (%zu B)", bits, len);
+      }
+    {
+      static const struct { gsize len; guint8 opcode; } invalid[] = {
+        { 0, 0 }, { 18880, 0x02 }, { 18881, 0x06 }
+      };
+      for (guint i = 0; i < G_N_ELEMENTS (invalid); i++)
+        {
+          g_autoptr(GError) e = NULL;
+          g_autofree guint8 *bytes = g_malloc0 (MAX (invalid[i].len, 1));
+          bytes[0] = invalid[i].opcode;
+          g_assert_true (g_file_set_contents (path, (const gchar *) bytes,
+                                             invalid[i].len, NULL));
+          gsize len = 0;
+          g_autofree guint8 *replay = validity_build_enroll_capture_command (
+              NULL, VALIDITY_CAPTURE_MODE_IDENTIFY, &len, &e);
+          CHECK (!replay && g_error_matches (e, G_IO_ERROR, G_IO_ERROR_INVALID_DATA),
+                 "reject malformed capture replay (%zu B, opcode 0x%02x)",
+                 invalid[i].len, invalid[i].opcode);
+        }
+    }
+    g_unsetenv ("VALIDITY0088_ENROLL_CAPTURE_CMD");
+
+    /* Host-part replay still requires its original exact length/opcode. */
+    g_setenv ("VALIDITY0088_ENROLL_HOSTPART_CMD", path, TRUE);
+    {
+      g_autoptr(GError) e = NULL;
+      g_autofree guint8 *bytes = g_malloc0 (10502);
+      bytes[0] = 0x06;
+      gsize len = 0;
+      g_assert_true (g_file_set_contents (path, (const gchar *) bytes, 10501, NULL));
+      g_autofree guint8 *replay = validity_build_enroll_hostpart_command (&len, &e);
+      CHECK (replay && len == 10501 && memcmp (replay, bytes, len) == 0,
+             "host-part replay retains exact 10501 B shape");
+      g_clear_pointer (&replay, g_free);
+      g_clear_error (&e);
+      g_assert_true (g_file_set_contents (path, (const gchar *) bytes, 10502, NULL));
+      replay = validity_build_enroll_hostpart_command (&len, &e);
+      CHECK (!replay && g_error_matches (e, G_IO_ERROR, G_IO_ERROR_INVALID_DATA),
+             "host-part replay rejects different length");
+    }
+    g_unsetenv ("VALIDITY0088_ENROLL_HOSTPART_CMD");
   }
 
   printf ("%s: %d failure(s)\n", failures ? "FAILED" : "passed", failures);

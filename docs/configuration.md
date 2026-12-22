@@ -40,7 +40,7 @@ libfprint examples on the command line.
 | Variable | Effect |
 |---|---|
 | `VALIDITY0088_ENROLL_HOSTPART_CMD=<path>` | Send the host-part payload from this file (10501 B, starting with opcode `0x06`) instead of the built-in one. |
-| `VALIDITY0088_ENROLL_CAPTURE_CMD=<path>` | Send the capture program from this file (18869 B, starting with `0x02`) as is — no capture mode byte, no calibration. |
+| `VALIDITY0088_ENROLL_CAPTURE_CMD=<path>` | Send the capture program from this file (known 1–8-bit trim capture lengths (18,813–18,909 B; 18,869 B for five bits and 18,881 B for six), starting with `0x02`) as is — no capture mode byte, no calibration. |
 
 Variables of older versions without effect now: `VALIDITY0088_BZ3_THRESHOLD`,
 `VALIDITY0088_NCC_THRESHOLD`, `VALIDITY0088_IMAGE_SCALE`,
