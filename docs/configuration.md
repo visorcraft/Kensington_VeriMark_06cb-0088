@@ -35,6 +35,8 @@ libfprint examples on the command line.
 
 ## Debugging overrides
 
+`VALIDITY0088_EXPERIMENTAL_TRIM5=1` is an **experimental compatibility test only** for a sensor with a factory trim span of 32 or 33 that disconnects during six-bit capture (upstream #15/#16). It fits the trim into the closest 32-code window before both calibration passes; each adjusted column changes by at most two codes. It uses a separate `calibration-trim5-experimental.bin` cache and prefixed calibration dumps, leaving the normal cache untouched. Disable the variable to restore normal lossless trim. No matcher threshold is changed, but effects on biometric accuracy have not been independently evaluated; do not use the experiment for production authentication. It is not a confirmed fix for the six-bit command. Never enable it automatically on a USB error.
+
 | Variable | Effect |
 |---|---|
 | `VALIDITY0088_ENROLL_HOSTPART_CMD=<path>` | Send the host-part payload from this file (10501 B, starting with opcode `0x06`) instead of the built-in one. |

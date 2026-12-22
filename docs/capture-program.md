@@ -87,6 +87,32 @@ For 5-bit trim the payload is 150 bytes plus two padding bytes. For 6-bit
 trim it is 164 bytes with no padding, and the marker moves from offset 147
 to 161. The expected program sizes are then 1929, 10281 and 18881 bytes.
 
+### Six-bit hardware follow-up (upstream #16)
+
+The reporter tested head `46d5f69`: the two 1929/10281-byte calibration
+programs returned complete frames, but the 18881-byte enrollment capture
+program caused the device to disconnect twice before finger detection.
+Five-bit clipping on the same unit worked for enrollment and verification.
+The original DLL's Windsor path (`FUN_1800926e0` -> `FUN_1800a0c60` ->
+`FUN_1800a3670`) confirms the descriptor layout and padding used here:
+non-frame transforms go in 0x43, inline frame groups stay in 0x30, only
+the entire 0x43 is rounded to four bytes. `FUN_180070de0` also copies the
+factory trim for this path without evidence of clipping. The baseline
+serializer appends `0x48` separately. The existing five-bit command and
+six-bit calibration results are not proof that the device accepts the
+larger capture program.
+
+A possible size boundary: with the driver's 32-byte MAC, 16-byte IV and
+CBC padding, the 18869-byte normal command gives a TLS fragment of
+0x49f0 bytes (including IV), and 18881 gives 0x4a00 bytes. This is a
+hypothesis about the device's receive limit, not a confirmed cause. A
+Windows six-bit capture program and its transport record sizes would
+help distinguish a device limit from a remaining command difference.
+The explicit `VALIDITY0088_EXPERIMENTAL_TRIM5=1` mode reproduces the
+reporter's workaround with separate calibration storage; the default
+remains lossless. Do not interpret that experiment as proof that five-bit
+clipping is as accurate as factory calibration.
+
 Everything else (register setup, timing, scan configuration) is the same on
 every 06cb:0088. There is no fallback: without a calibration the driver does
 not capture.

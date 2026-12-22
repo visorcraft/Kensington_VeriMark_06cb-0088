@@ -493,6 +493,7 @@ gboolean validity_cal_parse_config_response (const guint8 *plain,
                                              gsize         plain_len,
                                              guint8       *trim,
                                              GError      **error);
+gboolean validity_cal_prepare_trim (guint8 *trim, GError **error);
 gboolean validity_cal_frame_from_raw (const guint8 *raw,
                                       gsize         raw_len,
                                       guint8       *frame,

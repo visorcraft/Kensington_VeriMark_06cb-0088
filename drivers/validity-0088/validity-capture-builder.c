@@ -354,6 +354,68 @@ vcal_pack_trim (const guint8 *trim)
   return out;
 }
 
+/* Experimental compatibility mode: preserve normal lossless trim by default.
+ * Only accommodate ranges at most two codes wider than a 5-bit window.
+ * Select the minimum squared-error window, with a deterministic tie break.
+ * Run this before either calibration pass so all frames use the same trim. */
+static gboolean
+vcal_experimental_5bit (void)
+{
+  return g_strcmp0 (g_getenv ("VALIDITY0088_EXPERIMENTAL_TRIM5"), "1") == 0;
+}
+
+gboolean
+validity_cal_prepare_trim (guint8 *trim, GError **error)
+{
+  guint mn = 255, mx = 0, best_lo = 0, best_score = G_MAXUINT;
+  guint best_max = G_MAXUINT, changed = 0;
+
+  if (!vcal_experimental_5bit ())
+    return TRUE;
+
+  for (guint i = 0; i < VALIDITY_CAL_TRIM_LEN; i++)
+    {
+      mn = MIN (mn, trim[i]);
+      mx = MAX (mx, trim[i]);
+    }
+  if (mx - mn <= 31)
+    return TRUE;
+  if (mx - mn > 33)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+                   "experimental 5-bit trim only supports a range of at most 33 (got %u)",
+                   mx - mn);
+      return FALSE;
+    }
+
+  for (guint lo = mn; lo <= mx - 31; lo++)
+    {
+      guint score = 0, max_delta = 0;
+      for (guint i = 0; i < VALIDITY_CAL_TRIM_LEN; i++)
+        {
+          guint v = trim[i];
+          guint delta = v < lo ? lo - v : v > lo + 31 ? v - (lo + 31) : 0;
+          score += delta * delta;
+          max_delta = MAX (max_delta, delta);
+        }
+      if (score < best_score || (score == best_score && max_delta < best_max))
+        {
+          best_lo = lo;
+          best_score = score;
+          best_max = max_delta;
+        }
+    }
+  for (guint i = 0; i < VALIDITY_CAL_TRIM_LEN; i++)
+    {
+      guint8 v = CLAMP ((guint) trim[i], best_lo, best_lo + 31);
+      changed += v != trim[i];
+      trim[i] = v;
+    }
+  fp_info ("validity-0088: experimental 5-bit trim: %u..%u -> %u..%u, %u columns changed, max delta %u",
+           mn, mx, best_lo, best_lo + 31, changed, best_max);
+  return TRUE;
+}
+
 /* 0x34 "Timeslot Table 2D": first 144 B from rows 18/28/38 (FUN_18008fb90). */
 static void
 vcal_fill_timeslot (guint8 *payload, const guint8 *frame)
@@ -724,7 +786,8 @@ gboolean
 validity_cal_save (const ValidityCalibration *cal, GError **error)
 {
   g_autoptr(GByteArray) buf = g_byte_array_new ();
-  g_autofree gchar *path = vcal_path ("calibration.bin");
+  g_autofree gchar *path = vcal_path (vcal_experimental_5bit () ?
+                                      "calibration-trim5-experimental.bin" : "calibration.bin");
   guint8 hdr[12];
 
   if (!validity_pairing_ensure_storage_dir (error))
@@ -746,7 +809,8 @@ validity_cal_save (const ValidityCalibration *cal, GError **error)
 gboolean
 validity_cal_load (ValidityCalibration *cal, GError **error)
 {
-  g_autofree gchar *path = vcal_path ("calibration.bin");
+  g_autofree gchar *path = vcal_path (vcal_experimental_5bit () ?
+                                      "calibration-trim5-experimental.bin" : "calibration.bin");
   g_autofree guint8 *buf = NULL;
   gsize len = 0;
   const gsize want = 12 + VALIDITY_CAL_TRIM_LEN + 2 * VALIDITY_CAL_FRAME_LEN;
@@ -775,7 +839,9 @@ validity_cal_load (ValidityCalibration *cal, GError **error)
 void
 validity_cal_dump (const gchar *name, const guint8 *data, gsize len)
 {
-  g_autofree gchar *path = vcal_path (name);
+  g_autofree gchar *experimental_name = vcal_experimental_5bit () ?
+    g_strconcat ("trim5-experimental-", name, NULL) : NULL;
+  g_autofree gchar *path = vcal_path (experimental_name ? experimental_name : name);
 
   if (validity_pairing_ensure_storage_dir (NULL) &&
       g_file_set_contents (path, (const gchar *) data, len, NULL))

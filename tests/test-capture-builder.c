@@ -85,6 +85,9 @@ check_transform (const guint8 *cmd, gsize len, const guint8 *trim,
 {
   static const guint8 tail[12] = { [9] = 0x0c };
   guint copy = 4 + 7 * bits;
+  guint8 mn = 255;
+  for (guint i = 0; i < VALIDITY_CAL_TRIM_LEN; i++)
+    mn = MIN (mn, trim[i]);
 
   for (gsize off = 5; off + 4 <= len; )
     {
@@ -102,7 +105,7 @@ check_transform (const guint8 *cmd, gsize len, const guint8 *trim,
       for (guint j = 0; j < 2; j++)
         {
           const guint8 *q = p + 60 + j * copy;
-          if (q[0] != 8 + bits - 1 || q[1] != 110 || q[2] || q[3])
+          if (q[0] != 8 + bits - 1 || q[1] != mn || q[2] || q[3])
             return FALSE;
           for (guint i = 0; i < VALIDITY_CAL_TRIM_LEN; i++)
             {
@@ -139,6 +142,7 @@ main (int argc, char **argv)
   ValidityCalibration cal;
 
   g_setenv ("TEST_STORAGE_DIR", dir, TRUE);
+  g_unsetenv ("VALIDITY0088_EXPERIMENTAL_TRIM5");
 
   for (gint seed = 1; seed <= 3; seed++)
     {
@@ -207,6 +211,73 @@ main (int argc, char **argv)
     CHECK (c1 && c2 && c1[0x6d5] == 0x02 && c2[0x6d5] == 0x23 && memcmp (c1, c2, 0x6d5) == 0 &&
            memcmp (c1 + 0x6d6, c2 + 0x6d6, l1 - 0x6d6) == 0,
            "capture mode byte at 0x6d5 (0x02 identify / 0x23 enroll), rest identical");
+  }
+
+  /* Reporter-style range 114..147: default remains lossless, experimental
+   * calibration uses a bounded adjusted trim without replacing the cache. */
+  {
+    ValidityCalibration original, adjusted, back;
+    g_autoptr(GError) e = NULL;
+    synth_calibration (&original, 7, 33);
+    for (guint i = 0; i < VALIDITY_CAL_TRIM_LEN; i++)
+      original.trim[i] += 4;
+    adjusted = original;
+    CHECK (validity_cal_prepare_trim (adjusted.trim, &e) &&
+           memcmp (adjusted.trim, original.trim, sizeof original.trim) == 0,
+           "default preserves all 6-bit trim values");
+    CHECK (validity_cal_save (&original, &e), "lossless 6-bit cache saved");
+    g_setenv ("VALIDITY0088_EXPERIMENTAL_TRIM5", "1", TRUE);
+    CHECK (!validity_cal_load (&back, NULL), "experimental cache starts absent");
+    CHECK (validity_cal_prepare_trim (adjusted.trim, &e), "experimental range 33 is supported");
+    guint max_delta = 0, mn = 255, mx = 0;
+    for (guint i = 0; i < VALIDITY_CAL_TRIM_LEN; i++)
+      {
+        max_delta = MAX (max_delta, (guint) ABS ((gint) adjusted.trim[i] - original.trim[i]));
+        mn = MIN (mn, adjusted.trim[i]);
+        mx = MAX (mx, adjusted.trim[i]);
+      }
+    CHECK (mx - mn == 31 && max_delta <= 2, "trim fits five bits; max delta <= 2");
+    for (guint k = 0; k < G_N_ELEMENTS (kinds); k++)
+      {
+        gsize len = 0;
+        g_autofree guint8 *cmd = validity_cal_build_from_template (&adjusted, kinds[k], &len, &e);
+        CHECK (cmd && len == lens[k] && check_transform (cmd, len, adjusted.trim, 5, 152,
+                                                       kinds[k] == VALIDITY_CAL_PROG_CAPTURE),
+               "experimental program %u matches 5-bit size and effective trim", k);
+      }
+    CHECK (validity_cal_save (&adjusted, &e) && validity_cal_load (&back, &e) &&
+           memcmp (back.trim, adjusted.trim, sizeof back.trim) == 0,
+           "experimental cache round trips effective trim independently");
+    {
+      gsize len = 0;
+      g_autofree guint8 *cmd = validity_capture_build (NULL, VALIDITY_CAPTURE_MODE_ENROLL, &len, &e);
+      CHECK (cmd && len == 18869 && cmd[0x6d5] == 0x23 &&
+             check_transform (cmd, len, adjusted.trim, 5, 152, TRUE),
+             "real enrollment builder uses cached experimental trim");
+    }
+    g_unsetenv ("VALIDITY0088_EXPERIMENTAL_TRIM5");
+    CHECK (validity_cal_load (&back, &e) && memcmp (back.trim, original.trim, sizeof back.trim) == 0,
+           "unsetting experiment restores original lossless cache");
+    {
+      gsize len = 0;
+      g_autofree guint8 *cmd = validity_capture_build (NULL, VALIDITY_CAPTURE_MODE_ENROLL, &len, &e);
+      CHECK (cmd && len == 18881 && cmd[0x6d5] == 0x23 &&
+             check_transform (cmd, len, original.trim, 6, 164, TRUE),
+             "lossless enrollment builder retains complete 6-bit trim");
+    }
+    g_setenv ("VALIDITY0088_EXPERIMENTAL_TRIM5", "1", TRUE);
+    memset (adjusted.trim, 114, sizeof adjusted.trim);
+    adjusted.trim[0] = 147;
+    CHECK (validity_cal_prepare_trim (adjusted.trim, &e) &&
+           adjusted.trim[0] == 145 && adjusted.trim[1] == 114,
+           "minimum squared error preserves the common extreme");
+    synth_calibration (&adjusted, 7, 34);
+    original = adjusted;
+    CHECK (!validity_cal_prepare_trim (adjusted.trim, &e) && e &&
+           memcmp (adjusted.trim, original.trim, sizeof original.trim) == 0,
+           "ranges wider than 33 rejected without changing values");
+    g_clear_error (&e);
+    g_unsetenv ("VALIDITY0088_EXPERIMENTAL_TRIM5");
   }
 
   printf ("%s: %d failure(s)\n", failures ? "FAILED" : "passed", failures);
