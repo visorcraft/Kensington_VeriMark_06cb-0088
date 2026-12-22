@@ -674,6 +674,11 @@ validity_cal_config_cb (FpDevice     *device,
                                                  VALIDITY_CAL_TRIM_LEN, 16);
     fp_info ("validity-0088: calibration: factory trim %s...", hex);
   }
+  if (!validity_cal_prepare_trim (self->cal_work->trim, &err))
+    {
+      fpi_ssm_mark_failed (ssm, err);
+      return;
+    }
   fpi_ssm_next_state (ssm);
 }
 

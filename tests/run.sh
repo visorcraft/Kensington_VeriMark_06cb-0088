@@ -115,7 +115,8 @@ for t in test-print test-capture-builder test-pairing-key test-pretls-fail; do
                 && run_binary "$t" "$OUT/$t" ;;
         test-capture-builder)
             build "$t" "$T/test-capture-builder.c" "$T/stubs.c" \
-                "$DRV/validity-capture-builder.c" -- $LF \
+                "$DRV/validity-capture-builder.c" "$DRV/validity-commands.c" \
+                "$DRV/validity-enroll-data.c" "$DRV/validity-pubkeys.c" -- $LF \
                 && run_binary "$t" "$OUT/$t" ;;
         test-pairing-key)
             build "$t" "$T/test-pairing-key.c" "$T/stubs.c" "$T/stubs-usb.c" \
