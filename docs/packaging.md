@@ -3,7 +3,7 @@
 Two scripts in `packaging/`: `build-libfprint.sh` builds libfprint with the
 driver, `setup-fprintd.sh` makes the system's fprintd use that build. Nothing
 is installed over distribution files; fprintd loads the library from the
-build directory.
+build directory (on SELinux systems from a copy, see below).
 
 ## `build-libfprint.sh`
 
@@ -126,6 +126,19 @@ Run as root (`sudo`), from a normal terminal — sandboxed shells that set the
 | `--remove` | Remove all drop-ins of this script; the credential is kept |
 
 After rebuilding the library: `sudo systemctl restart fprintd`.
+
+### SELinux systems (Fedora, RHEL)
+
+The drop-in above does not work with SELinux enabled: `LD_LIBRARY_PATH` is
+dropped when fprintd enters its confined domain (`fprintd_t`), which also
+cannot read files labelled as home content. When `selinuxenabled` succeeds,
+`<builddir>` instead copies the library to `/usr/local/lib64/validity-0088/`
+(label `lib_t`) and bind-mounts the copy over `/usr/lib64/libfprint-2.so.2.0.0`
+in the fprintd service only. The distro file is not changed and fprintd stays
+confined. **After rebuilding, run the script on the build directory again**;
+`--status` says when the copy is out of date. `--remove` deletes the copy. Do
+not work around this by starting fprintd through `/usr/bin/env`: that runs it
+unconfined.
 
 ### Without the script
 

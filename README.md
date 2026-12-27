@@ -65,7 +65,9 @@ fprintd-list "$USER"
 ```
 
 Nothing is installed over your distribution's files: fprintd loads the library
-from the build directory through a systemd drop-in. Undo with
+from the build directory through a systemd drop-in. On SELinux systems (Fedora,
+RHEL) it loads a copy in `/usr/local/lib64/validity-0088` instead, so run step 2
+again after each rebuild ([details](docs/packaging.md#selinux-systems-fedora-rhel)). Undo with
 `sudo packaging/setup-fprintd.sh --remove`. Run `sudo` commands in a normal
 terminal (sandboxed shells that set "no new privileges" cannot use sudo).
 
