@@ -285,33 +285,43 @@ validity_build_flash_sign_command (guint8        partition_id,
 static guint8 *
 load_reference_command (const gchar *env_name,
                         guint8       expected_opcode,
-                        gsize        expected_len,
+                        const gsize *expected_lengths,
+                        gsize        n_lengths,
                         gsize       *out_len,
                         GError     **error)
 {
   const gchar *path = g_getenv (env_name);
   gchar *contents = NULL;
   gsize len = 0;
+  gboolean valid_length = FALSE;
+  g_autoptr(GString) lengths = g_string_new (NULL);
+
+  for (gsize i = 0; i < n_lengths; i++)
+    g_string_append_printf (lengths, "%s%zu", i ? ", " : "", expected_lengths[i]);
 
   if (path == NULL || path[0] == '\0')
     {
       g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
                    "set %s to the path of the captured payload "
-                   "(expected len=%zu opcode=0x%02x)",
-                   env_name, expected_len, expected_opcode);
+                   "(expected len=%s opcode=0x%02x)",
+                   env_name, lengths->str, expected_opcode);
       return NULL;
     }
 
   if (!g_file_get_contents (path, &contents, &len, error))
     return NULL;
 
-  if (len != expected_len || (guint8) contents[0] != expected_opcode)
+  for (gsize i = 0; i < n_lengths; i++)
+    if (len == expected_lengths[i])
+      valid_length = TRUE;
+
+  if (!valid_length || len == 0 || (guint8) contents[0] != expected_opcode)
     {
       g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
                    "%s has invalid shape: len=%zu opcode=0x%02x "
-                   "(expected len=%zu opcode=0x%02x)",
-                   path, len, (guint8) contents[0],
-                   expected_len, expected_opcode);
+                   "(expected len=%s opcode=0x%02x)",
+                   path, len, len ? (guint8) contents[0] : 0,
+                   lengths->str, expected_opcode);
       g_free (contents);
       return NULL;
     }
@@ -333,7 +343,7 @@ validity_build_enroll_hostpart_command (gsize   *out_len,
   if (g_getenv ("VALIDITY0088_ENROLL_HOSTPART_CMD") != NULL)
     return load_reference_command (
         "VALIDITY0088_ENROLL_HOSTPART_CMD",
-        VALIDITY_OP_INIT_MSG4, 10501, out_len, error);
+        VALIDITY_OP_INIT_MSG4, (const gsize[]) { 10501 }, 1, out_len, error);
 
   /* 2. Disk cache - populated by a future per-device pairing extension
    *    that records the hostpart variant the device negotiated. Absent
@@ -376,9 +386,17 @@ validity_build_enroll_capture_command (FpDevice            *dev,
   ValiditySession *session = dev != NULL ? validity_device_get_session (dev) : NULL;
 
   if (g_getenv ("VALIDITY0088_ENROLL_CAPTURE_CMD") != NULL)
-    return load_reference_command (
-        "VALIDITY0088_ENROLL_CAPTURE_CMD",
-        VALIDITY_OP_CAPTURE_PROGRAM, 18869, out_len, error);
+    {
+      /* The 0x43 transform contains two packed trim tables. Its padded
+       * record length varies with the 1..8-bit width; the rest of the
+       * capture program is fixed. Keep the replay bounded to known shapes. */
+      static const gsize capture_lengths[] = {
+        18813, 18825, 18841, 18853, 18869, 18881, 18897, 18909
+      };
+      return load_reference_command (
+          "VALIDITY0088_ENROLL_CAPTURE_CMD", VALIDITY_OP_CAPTURE_PROGRAM,
+          capture_lengths, G_N_ELEMENTS (capture_lengths), out_len, error);
+    }
 
   return validity_capture_build (session != NULL ? &session->rom_info : NULL,
                                  mode, out_len, error);

@@ -354,6 +354,68 @@ vcal_pack_trim (const guint8 *trim)
   return out;
 }
 
+/* Experimental compatibility mode: preserve normal lossless trim by default.
+ * Only accommodate ranges at most two codes wider than a 5-bit window.
+ * Select the minimum squared-error window, with a deterministic tie break.
+ * Run this before either calibration pass so all frames use the same trim. */
+static gboolean
+vcal_experimental_5bit (void)
+{
+  return g_strcmp0 (g_getenv ("VALIDITY0088_EXPERIMENTAL_TRIM5"), "1") == 0;
+}
+
+gboolean
+validity_cal_prepare_trim (guint8 *trim, GError **error)
+{
+  guint mn = 255, mx = 0, best_lo = 0, best_score = G_MAXUINT;
+  guint best_max = G_MAXUINT, changed = 0;
+
+  if (!vcal_experimental_5bit ())
+    return TRUE;
+
+  for (guint i = 0; i < VALIDITY_CAL_TRIM_LEN; i++)
+    {
+      mn = MIN (mn, trim[i]);
+      mx = MAX (mx, trim[i]);
+    }
+  if (mx - mn <= 31)
+    return TRUE;
+  if (mx - mn > 33)
+    {
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+                   "experimental 5-bit trim only supports a range of at most 33 (got %u)",
+                   mx - mn);
+      return FALSE;
+    }
+
+  for (guint lo = mn; lo <= mx - 31; lo++)
+    {
+      guint score = 0, max_delta = 0;
+      for (guint i = 0; i < VALIDITY_CAL_TRIM_LEN; i++)
+        {
+          guint v = trim[i];
+          guint delta = v < lo ? lo - v : v > lo + 31 ? v - (lo + 31) : 0;
+          score += delta * delta;
+          max_delta = MAX (max_delta, delta);
+        }
+      if (score < best_score || (score == best_score && max_delta < best_max))
+        {
+          best_lo = lo;
+          best_score = score;
+          best_max = max_delta;
+        }
+    }
+  for (guint i = 0; i < VALIDITY_CAL_TRIM_LEN; i++)
+    {
+      guint8 v = CLAMP ((guint) trim[i], best_lo, best_lo + 31);
+      changed += v != trim[i];
+      trim[i] = v;
+    }
+  fp_info ("validity-0088: experimental 5-bit trim: %u..%u -> %u..%u, %u columns changed, max delta %u",
+           mn, mx, best_lo, best_lo + 31, changed, best_max);
+  return TRUE;
+}
+
 /* 0x34 "Timeslot Table 2D": first 144 B from rows 18/28/38 (FUN_18008fb90). */
 static void
 vcal_fill_timeslot (guint8 *payload, const guint8 *frame)
@@ -435,24 +497,38 @@ vcal_build_line_update (GByteArray   *out,
   return TRUE;
 }
 
-/* 0x43 "Line Update Transform": [u32][56 B column map][trim x2][rest]. */
+/* FUN_18009a690 writes one 4-byte descriptor per non-frame 0x30 entry,
+ * immediately followed by its data. Only the complete 0x43 is padded.
+ * The skeleton has a column map, two 5-bit placeholders and three
+ * data-less descriptors. Keep those descriptors, discard the old padding. */
 static gboolean
-vcal_patch_transform (guint8 *payload, guint16 len, const guint8 *trim,
-                      GError **error)
+vcal_build_transform (GByteArray *out, const guint8 *payload, guint16 len,
+                      const guint8 *trim, GError **error)
 {
+  const guint prefix = 4 + VALIDITY_CAL_ROWS;
+  const guint tail = prefix + 2 * (4 + VALIDITY_CAL_TRIM_LEN * 5 / 8);
+  const guint tail_len = 3 * 4;
   g_autoptr(GByteArray) packed = vcal_pack_trim (trim);
-  gsize pos = 4 + VALIDITY_CAL_ROWS;
+  guint size = prefix + 2 * packed->len + tail_len;
+  guint pad = (4 - size % 4) % 4;
+  guint8 hdr[4];
+  static const guint8 zeros[3] = { 0 };
 
-  if (pos + 2 * packed->len > len ||
-      (payload[pos] & 7) != (packed->data[0] & 7))
+  if (len != tail + tail_len + 2 || payload[prefix] != 0x0c)
     {
-      g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
-                   "trim needs %u bits; template 0x43 layout differs",
-                   (packed->data[0] & 7) + 1u);
+      g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                   "unexpected template 0x43 layout");
       return FALSE;
     }
-  memcpy (payload + pos, packed->data, packed->len);
-  memcpy (payload + pos + packed->len, packed->data, packed->len);
+
+  validity_put_le16 (hdr, 0x43);
+  validity_put_le16 (hdr + 2, (guint16) (size + pad));
+  g_byte_array_append (out, hdr, 4);
+  g_byte_array_append (out, payload, prefix);
+  g_byte_array_append (out, packed->data, packed->len);
+  g_byte_array_append (out, packed->data, packed->len);
+  g_byte_array_append (out, payload + tail, tail_len);
+  g_byte_array_append (out, zeros, pad);
   return TRUE;
 }
 
@@ -538,19 +614,22 @@ validity_cal_build_program (const guint8              *tmpl,
           continue;
         }
 
+      if (r->type == 0x43)
+        {
+          if (!vcal_build_transform (body, src + 4, r->len, cal->trim, error))
+            return NULL;
+          continue;
+        }
+
       g_byte_array_append (body, src, 4 + r->len);
       if (r->type == 0x34 && r->len >= VCAL_TS_LEN)
         vcal_fill_timeslot (body->data + at + 4, frame);
-      else if (r->type == 0x43 &&
-               !vcal_patch_transform (body->data + at + 4, r->len, cal->trim, error))
-        return NULL;
     }
 
   if (cal_prog)
     for (guint t = 0; t < G_N_ELEMENTS (cal_tail); t++)
       {
         const VcalRec *r = vcal_find (recs, cal_tail[t]);
-        gsize at = body->len;
         if (r == NULL)
           continue;
         if (r->type == 0x30)
@@ -560,10 +639,13 @@ validity_cal_build_program (const guint8              *tmpl,
               return NULL;
             continue;
           }
+        if (r->type == 0x43)
+          {
+            if (!vcal_build_transform (body, tmpl + r->off + 4, r->len, cal->trim, error))
+              return NULL;
+            continue;
+          }
         g_byte_array_append (body, tmpl + r->off, 4 + r->len);
-        if (r->type == 0x43 &&
-            !vcal_patch_transform (body->data + at + 4, r->len, cal->trim, error))
-          return NULL;
       }
 
   return vcal_finish (body, cal_prog ? VALIDITY_CAL_RAW_LINES : 0, out_len);
@@ -704,7 +786,8 @@ gboolean
 validity_cal_save (const ValidityCalibration *cal, GError **error)
 {
   g_autoptr(GByteArray) buf = g_byte_array_new ();
-  g_autofree gchar *path = vcal_path ("calibration.bin");
+  g_autofree gchar *path = vcal_path (vcal_experimental_5bit () ?
+                                      "calibration-trim5-experimental.bin" : "calibration.bin");
   guint8 hdr[12];
 
   if (!validity_pairing_ensure_storage_dir (error))
@@ -726,7 +809,8 @@ validity_cal_save (const ValidityCalibration *cal, GError **error)
 gboolean
 validity_cal_load (ValidityCalibration *cal, GError **error)
 {
-  g_autofree gchar *path = vcal_path ("calibration.bin");
+  g_autofree gchar *path = vcal_path (vcal_experimental_5bit () ?
+                                      "calibration-trim5-experimental.bin" : "calibration.bin");
   g_autofree guint8 *buf = NULL;
   gsize len = 0;
   const gsize want = 12 + VALIDITY_CAL_TRIM_LEN + 2 * VALIDITY_CAL_FRAME_LEN;
@@ -755,7 +839,9 @@ validity_cal_load (ValidityCalibration *cal, GError **error)
 void
 validity_cal_dump (const gchar *name, const guint8 *data, gsize len)
 {
-  g_autofree gchar *path = vcal_path (name);
+  g_autofree gchar *experimental_name = vcal_experimental_5bit () ?
+    g_strconcat ("trim5-experimental-", name, NULL) : NULL;
+  g_autofree gchar *path = vcal_path (experimental_name ? experimental_name : name);
 
   if (validity_pairing_ensure_storage_dir (NULL) &&
       g_file_set_contents (path, (const gchar *) data, len, NULL))
