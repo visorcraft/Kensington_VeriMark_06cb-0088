@@ -63,8 +63,8 @@ driver to rewrite a stored print during verify).
 
 One 32-byte random key per installation. The driver looks in this order:
 
-1. `$CREDENTIALS_DIRECTORY/validity0088-print-key` — the systemd credential
-   (fprintd setup, below).
+1. `$CREDENTIALS_DIRECTORY/validity0088-print-key` — the key from the systemd
+   credential (fprintd setup, below).
 2. `print-key` in the driver's storage directory
    (`/var/lib/fprint/validity-0088-pairing/` under fprintd,
    `~/.local/share/libfprint/verimark-06cb-0088/` for the examples), mode 600.
@@ -90,31 +90,71 @@ credential is the real protection.
 
 `setup-fprintd.sh --encrypt-prints`:
 
-1. If `/etc/credstore.encrypted/validity0088-print-key` already exists, reuse
-   it (it must decrypt to 32 bytes; a credential that cannot be decrypted is
-   never replaced). Otherwise, if `/var/lib/fprint/validity-0088-pairing/print-key`
+1. If `/etc/validity0088/print-key.cred` already exists, reuse it (it must
+   decrypt to 32 bytes; a credential that cannot be decrypted is never
+   replaced). Otherwise, if `/var/lib/fprint/validity-0088-pairing/print-key`
    exists, encrypt that key (so existing encrypted prints stay readable),
    else a new random one. The key goes through a pipe only, never a new
-   plaintext file:
+   plaintext file on disk:
 
        head -c 32 /dev/urandom |
          systemd-creds encrypt --name=validity0088-print-key \
            --with-key=host+tpm2 --tpm2-pcrs= - \
-           /etc/credstore.encrypted/validity0088-print-key
+           /etc/validity0088/print-key.cred
 
    `--with-key=host` instead when `systemd-creds has-tpm2` does not report
    full TPM support (needs the `libtss2` libraries). The new credential is
-   decrypted once and compared before it replaces anything.
-2. Write the drop-in `fprintd.service.d/validity0088-print-key.conf` with
-   `ImportCredential=validity0088-print-key` and `DeviceAllow=/dev/tpmrm0 rw`.
-   systemd decrypts the credential inside the unit's device policy, and
-   fprintd's unit only allows the fingerprint device classes (USB, SPI,
-   hidraw, rtc); without the extra line the TPM open fails ("Operation not
-   permitted") and fprintd exits with 243. `LoadCredentialEncrypted=` is
-   documented to add `/dev/tpmrm0` by itself; `ImportCredential=` in systemd
-   255 does not.
-3. Restart fprintd and check that `/run/credentials/fprintd.service/` holds
-   the key.
+   decrypted once and compared before it replaces anything. The directory is
+   mode 700, the file 600.
+2. Install the helper unit `/etc/systemd/system/validity0088-print-key.service`:
+
+       [Unit]
+       Before=fprintd.service
+       [Service]
+       Type=oneshot
+       RemainAfterExit=yes
+       UMask=0077
+       RuntimeDirectory=validity0088
+       RuntimeDirectoryMode=0700
+       ExecStart=/usr/bin/systemd-creds decrypt --name=validity0088-print-key \
+           /etc/validity0088/print-key.cred /run/validity0088/print-key
+
+3. Write the fprintd drop-in `fprintd.service.d/validity0088-print-key.conf`:
+   `Wants=` and `After=validity0088-print-key.service`,
+   `LoadCredential=validity0088-print-key:/run/validity0088/print-key`, which
+   passes the decrypted key to fprintd (`/run/credentials/fprintd.service/`),
+   and `SetCredential=validity0088-print-key:unavailable`. The last one is the
+   fallback when the helper failed: systemd does not start a unit whose
+   `LoadCredential=` file is missing, unless `SetCredential=` gives a default.
+   The driver ignores the fallback (not a 32-byte key) with a warning in the log.
+4. Restart the helper and fprintd, and check that the helper produced the key
+   and fprintd received it.
+
+The helper is not enabled; fprintd pulls it in (`Wants=`) whenever it starts,
+including D-Bus activation after boot. It runs once per boot.
+
+**Why a helper unit.** systemd fails a unit whose credential cannot be
+decrypted (exit 243/CREDENTIALS, see the table below). If fprintd imported the
+encrypted credential itself, a cleared TPM would stop fprintd for every
+fingerprint reader. With the helper only the helper fails; fprintd starts
+without the key, other readers and unencrypted prints keep working, and
+encrypted prints report "key not available". Two side effects: fprintd's unit
+needs no access to the TPM (its device policy only lists the fingerprint
+device classes, so importing the encrypted credential directly also needed
+`DeviceAllow=/dev/tpmrm0 rw`), and the decrypted key sits in
+`/run/validity0088` (RAM, mode 700, root only) until reboot or until the
+helper is stopped; systemd then removes the directory. That copy is what
+fprintd would hold in memory anyway; the protection is against copies of the
+disk, not against root. The directory belongs to this helper alone: the shared
+`/run/credstore` would offer the key to every unit that imports credentials by
+name.
+
+**Earlier setups** (before the helper unit) kept the credential at
+`/etc/credstore.encrypted/validity0088-print-key`, which fprintd imported
+directly. `--encrypt-prints` moves it to `/etc/validity0088/print-key.cred`
+(same `--name`, so the key and the prints stay the same) and rewrites the
+drop-in. If both locations
+hold a credential with different keys, the script stops and changes nothing.
 
 `--drop-file-key` then deletes the old `print-key` file, but only if the
 credential decrypts to exactly the same key.
@@ -123,11 +163,12 @@ Turning encryption off and on: `--encryption-off` writes a drop-in
 (`validity0088-encryption.conf`) with `VALIDITY0088_PRINT_ENCRYPTION=0`, so
 new prints are stored unencrypted; encrypted prints stay readable while
 their key exists. `--encryption-on` removes that drop-in. Only
-`--delete-key` (with confirmation) removes the key, and with it access to the
-encrypted prints. `--status` shows the configuration and counts encrypted
+`--delete-key` (with confirmation) removes the key (credential, key file,
+helper unit and the decrypted copy), and with it access to the encrypted
+prints. `--status` shows the configuration and counts encrypted
 and unencrypted prints of this driver in `/var/lib/fprint`. `--remove` removes the drop-ins
-and keeps the credential file, so removing them never makes prints
-unreadable.
+and the helper unit and keeps the credential file, so removing them never
+makes prints unreadable.
 
 Why these choices:
 
@@ -159,8 +200,9 @@ binding would stop that, at the price above.
 |---|---|
 | Print is format 2, its key is not available | verify/identify: `FP_DEVICE_ERROR_DATA_INVALID`, "print encrypted with key …, key not available; restore the key or enroll again". Identify skips that print and continues with the others. |
 | Key present, GCM tag check fails | same error, "print damaged or encrypted with another key". |
-| Credential configured but missing | fprintd starts without it (tested); the driver falls back to the key file, encrypted prints without a matching key give the error above. |
-| Credential configured but undecryptable (TPM cleared, file damaged) | **fprintd does not start** (exit status 243/CREDENTIALS, tested). PAM falls back to the password. See *Recovery* and *Possible rework* below. |
+| Credential configured but missing | the helper unit fails, fprintd starts without the key (tested); the driver falls back to the key file, encrypted prints without a matching key give the error above. |
+| Credential configured but undecryptable (TPM cleared, file damaged) | the same: only the helper unit fails (tested), fprintd and other readers keep working, encrypted prints give the error above. `--status` shows "key NOT available"; see *Recovery*. |
+| The same, then a finger is enrolled | the driver finds no usable key and creates a new **plain** `print-key` file (or uses the one that is there). `--status` warns about this while the credential cannot be decrypted. |
 | No key anywhere at enroll | `print-key` file created, print encrypted. |
 | No key, and the file cannot be created (storage not writable, disk full) | print stored **unencrypted** (format 1) with a warning; enrolling the finger again later encrypts it. |
 | `print-key` exists but is not a valid key (wrong size, unreadable) | enroll fails; the file is never replaced, so prints made with the real key are not lost. |
@@ -171,9 +213,8 @@ Nothing is ever deleted automatically.
 ## Credential behaviour of systemd 255 (tested 2026-10-20)
 
 Transient units (`systemd-run`) on this machine, systemd 255, TPM with
-`libtss2`, credential sealed `host+tpm2` without PCRs. These units had no
-device policy; fprintd's has one, which is why the drop-in also needs
-`DeviceAllow=/dev/tpmrm0 rw`.
+`libtss2`, credential sealed `host+tpm2` without PCRs, units without a device
+policy:
 
 | Credential | `ImportCredential=` | `LoadCredentialEncrypted=` (name only) |
 |---|---|---|
@@ -181,39 +222,38 @@ device policy; fprintd's has one, which is why the drop-in also needs
 | missing | starts, no credential | starts, no credential |
 | corrupt / undecryptable | **unit fails, exit 243** | **unit fails, exit 243** |
 
-The chosen setup accepts that an undecryptable credential stops fprintd (for
-all fingerprint readers) until the credential is moved away.
+The first setup imported the encrypted credential into fprintd, which then
+also needed `DeviceAllow=/dev/tpmrm0 rw` (fprintd's device policy blocked the
+TPM: "Operation not permitted", exit 243) and stopped fprintd whenever the
+credential could not be decrypted. The helper unit was tested the same way
+before it replaced that setup: valid credential → the consumer unit got the
+32-byte key, the plaintext copy was mode 600 in a mode-700 directory; missing
+or corrupt credential → the helper failed, the consumer unit still started,
+without the key.
 
-### Possible rework: decrypt in a helper unit
+fprintd first imported the decrypted key from the shared `/run/credstore`. Now
+it loads it from the helper's own directory. Tested with systemd 255
+(2027-01-02, host key only, no TPM):
 
-To keep fprintd starting when the credential cannot be decrypted:
-
-- Store the credential under a path systemd does not search on its own, e.g.
-  `/etc/validity0088/print-key.cred`.
-- A oneshot unit `validity0088-print-key.service` (`Before=fprintd.service`,
-  `RemainAfterExit=yes`, `UMask=0077`) runs
-  `systemd-creds decrypt --name=validity0088-print-key /etc/validity0088/print-key.cred /run/credstore/validity0088-print-key`
-  (after `mkdir -p -m 0700 /run/credstore`).
-- fprintd's drop-in: `Wants=` + `After=validity0088-print-key.service` and
-  `ImportCredential=validity0088-print-key`, which finds the plaintext key in
-  `/run/credstore/` — or nothing, which is fine (see table).
-
-If decryption fails only the helper unit fails; fprintd starts, other
-readers and unencrypted prints keep working, and encrypted prints report
-"key not available". Cost: one more unit, and a decrypted key copy in
-`/run` (RAM, root only) until reboot. Not done for now to keep the setup
-simple.
+| Key file of the helper | `LoadCredential=` alone | with `SetCredential=…:unavailable` |
+|---|---|---|
+| present | starts, 32 B credential | starts, 32 B credential |
+| missing (helper failed) | **unit fails, exit 243** | starts, credential is the text `unavailable` |
 
 ## Recovery
 
 When the credential can no longer be decrypted (TPM cleared in the firmware
-setup, by Windows "Clear TPM" or by some firmware updates), fprintd does not
-start and the journal shows status `243/CREDENTIALS`. The prints encrypted
-with that key are lost. To recover:
+setup, by Windows "Clear TPM" or by some firmware updates), fprintd still
+starts, but prints encrypted with that key no longer verify ("key not
+available"), `--status` reports the credential as "CANNOT be decrypted" and
+`journalctl -u validity0088-print-key` shows the failed decryption.
+
+**Do not enroll right away if you still have a copy of the key**: without a
+usable key the next enrollment creates a new, plain `print-key` file. Without
+a copy, the prints are lost. To recover:
 
 ```bash
-sudo mv /etc/credstore.encrypted/validity0088-print-key /etc/credstore.encrypted/validity0088-print-key.broken
-sudo systemctl restart fprintd
+sudo mv /etc/validity0088/print-key.cred /etc/validity0088/print-key.cred.broken
 fprintd-delete "$USER"
 fprintd-enroll "$USER"
 sudo packaging/setup-fprintd.sh --encrypt-prints
@@ -221,6 +261,11 @@ sudo packaging/setup-fprintd.sh --encrypt-prints
 
 The new enrollment creates a new key file, which `--encrypt-prints` turns
 into a new credential; run `--drop-file-key` after a successful verify.
+
+With a setup from before the helper unit (credential in
+`/etc/credstore.encrypted/`), fprintd itself does not start (status
+`243/CREDENTIALS`): move `/etc/credstore.encrypted/validity0088-print-key`
+away, run `sudo systemctl restart fprintd`, then continue as above.
 
 ## Code layout
 
@@ -242,12 +287,22 @@ On the sensor, with the libfprint examples: enroll (format 2 written,
 gallery mixing format 1 and format 2; remove the key → clear error.
 
 With fprintd (needs `sudo` in a normal terminal): `--encrypt-prints`, enroll,
-verify, PAM login; then move the credential away to see the failure case.
+verify, PAM login; then make the credential undecryptable to see that only the
+helper fails.
 
-## Decisions to confirm
+## Decisions
 
-1. Always encrypt new prints, creating a `print-key` file when no credential
-   is set up (proposed), or encrypt only once `--encrypt-prints` was run?
-2. AAD with the device id only (proposed), or also user name and finger?
-3. No PCR binding (proposed), accepting that another OS with access to the
-   Linux partition and the TPM could decrypt?
+Taken when the design was accepted (2026-10-20):
+
+1. **New prints are always encrypted.** When no credential is set up, the
+   driver creates the `print-key` file at the first enrollment, so
+   encryption works without systemd and without running `--encrypt-prints`.
+   `VALIDITY0088_PRINT_ENCRYPTION=0` (`--encryption-off`) turns it off.
+2. **The AAD binds a template to its device id only**, not to the user name
+   or finger: renaming an account must not break its prints, and swapping
+   templates between users needs root anyway.
+3. **No PCR binding.** The credential is bound to this TPM and this disk's
+   host key, not to the boot state, so firmware, Secure Boot or Windows
+   updates do not lock the prints. Accepted trade-off: another OS on the
+   same machine with access to the Linux partition and the TPM could
+   decrypt the key.
