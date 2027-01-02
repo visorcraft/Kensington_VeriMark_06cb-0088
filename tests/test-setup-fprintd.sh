@@ -6,8 +6,8 @@
 # directory, with stand-ins for systemctl and systemd-creds (the fake
 # "encryption" prefixes FAKECRED; decryption fails without it, like a
 # credential that cannot be decrypted). The systemctl stand-in plays the
-# print key helper unit (restart decrypts the credential into run/credstore,
-# stop removes it) and fprintd's ImportCredential=. Runs as root (e.g. in a container)
+# print key helper unit (restart decrypts the credential into run/validity0088,
+# stop removes it) and fprintd's LoadCredential= with its SetCredential= fallback. Runs as root (e.g. in a container)
 # or as root of a user namespace (unshare -r); prints "skip" if neither works.
 #
 # SPDX-License-Identifier: LGPL-2.1-or-later
@@ -42,15 +42,16 @@ echo "systemctl \$*" >> "$W/systemctl.log"
 case "\$1 \${2:-}" in
   show*)   echo \${FAKE_PID:-4242} ;;
   "restart validity0088-print-key.service")
-           mkdir -p "$W/run/credstore"
+           mkdir -p -m 700 "$W/run/validity0088"
            exec "$W/bin/systemd-creds" decrypt --name=validity0088-print-key \
-                "$W/etc/validity0088/print-key.cred" "$W/run/credstore/validity0088-print-key" ;;
+                "$W/etc/validity0088/print-key.cred" "$W/run/validity0088/print-key" ;;
   "stop validity0088-print-key.service")
-           rm -f "$W/run/credstore/validity0088-print-key" ;;
+           rm -rf "$W/run/validity0088" ;;
   restart*) rm -f "$W/run/credentials/fprintd.service/validity0088-print-key"
-           [ -f "$W/etc/systemd/system/fprintd.service.d/validity0088-print-key.conf" ] &&
-           [ -f "$W/run/credstore/validity0088-print-key" ] &&
-           touch "$W/run/credentials/fprintd.service/validity0088-print-key"
+           if [ -f "$W/etc/systemd/system/fprintd.service.d/validity0088-print-key.conf" ]; then
+             cp "$W/run/validity0088/print-key" "$W/run/credentials/fprintd.service/validity0088-print-key" 2>/dev/null ||
+             printf unavailable > "$W/run/credentials/fprintd.service/validity0088-print-key"
+           fi
            exit \${FAKE_RESTART_RC:-0} ;;
 esac
 exit 0
@@ -81,7 +82,7 @@ sed -e "s|^OVERRIDE_DIR=.*|OVERRIDE_DIR=$W/etc/systemd/system/fprintd.service.d|
     -e "s|^CRED_DIR=.*|CRED_DIR=$W/etc/validity0088|" \
     -e "s|^LEGACY_CRED_FILE=.*|LEGACY_CRED_FILE=$W/etc/credstore.encrypted/validity0088-print-key|" \
     -e "s|^UNIT_DIR=.*|UNIT_DIR=$W/etc/systemd/system|" \
-    -e "s|^RUN_CREDSTORE=.*|RUN_CREDSTORE=$W/run/credstore|" \
+    -e "s|^RUN_DIR=.*|RUN_DIR=$W/run/validity0088|" \
     -e "s|^KEY_FILE=.*|KEY_FILE=$W/var/lib/fprint/validity-0088-pairing/print-key|" \
     -e "s|^PRINT_ROOT=.*|PRINT_ROOT=$W/var/lib/fprint|" \
     -e "s|^PROC=.*|PROC=$W/proc|" \
@@ -95,7 +96,7 @@ OV="$D/override.conf"
 C="$W/etc/validity0088/print-key.cred"
 LC="$W/etc/credstore.encrypted/validity0088-print-key"
 H="$W/etc/systemd/system/validity0088-print-key.service"
-PK="$W/run/credstore/validity0088-print-key"
+PK="$W/run/validity0088/print-key"
 K="$W/var/lib/fprint/validity-0088-pairing/print-key"
 P="$W/var/lib/fprint/user/validity-0088/dev"
 
@@ -169,16 +170,18 @@ run --encrypt-prints
 check '[ $RC -eq 0 ] && [ "$(tail -c +9 "$C" | cmp - "$K" && echo same)" = same ]' \
       "encrypt-prints: existing key file imported into the credential"
 check '[ "$(stat -c %a "$C")" = 600 ]' "encrypt-prints: credential mode 600"
-check 'grep -q "^ImportCredential=validity0088-print-key" "$D/validity0088-print-key.conf" &&
+check 'grep -q "^LoadCredential=validity0088-print-key:$PK$" "$D/validity0088-print-key.conf" &&
+       grep -q "^SetCredential=validity0088-print-key:unavailable$" "$D/validity0088-print-key.conf" &&
        grep -q "^Wants=validity0088-print-key.service" "$D/validity0088-print-key.conf" &&
        grep -q "^After=validity0088-print-key.service" "$D/validity0088-print-key.conf" &&
        ! grep -q DeviceAllow "$D/validity0088-print-key.conf"' \
-      "encrypt-prints: drop-in pulls in the helper and imports the key, no TPM access for fprintd"
+      "encrypt-prints: drop-in pulls in the helper and loads the key with a fallback, no TPM access for fprintd"
 check 'grep -q "^ExecStart=$W/bin/systemd-creds decrypt --name=validity0088-print-key $C $PK$" "$H" &&
        grep -q "^Before=fprintd.service" "$H" && grep -q "^UMask=0077" "$H" &&
-       grep -q "^ExecStop=.*rm -f $PK$" "$H"' \
-      "encrypt-prints: helper unit decrypts the credential into run/credstore"
-check 'cmp -s "$PK" "$K" && [ -e "$W/run/credentials/fprintd.service/validity0088-print-key" ]' \
+       grep -q "^RuntimeDirectory=validity0088$" "$H" && grep -q "^RuntimeDirectoryMode=0700$" "$H" &&
+       ! grep -q credstore "$H"' \
+      "encrypt-prints: helper unit decrypts the credential into its own runtime directory"
+check 'cmp -s "$PK" "$K" && cmp -s "$W/run/credentials/fprintd.service/validity0088-print-key" "$K"' \
       "encrypt-prints: helper provided the key, fprintd received it"
 cp "$C" "$W/c.before"
 run --encrypt-prints
@@ -194,6 +197,12 @@ run --encrypt-prints
 check '[ $RC -ne 0 ] && [ "$(cat "$C")" = garbage ]' "encrypt-prints: undecryptable credential never replaced"
 run --status
 check 'echo "$OUTPUT" | grep -q "CANNOT be decrypted"' "status: undecryptable credential reported"
+check 'echo "$OUTPUT" | grep -q "next enrollment creates a new, PLAIN key file" && echo "$OUTPUT" | grep -q "Recovery"' \
+      "status: warns that the next enrollment creates a plain key file"
+head -c 32 /dev/urandom > "$K"
+run --status
+check 'echo "$OUTPUT" | grep -q "New prints use the PLAIN key file"' "status: warns that new prints use the plain key file"
+rm -f "$K"
 rm -f "$C"
 run --encrypt-prints
 check '[ $RC -eq 0 ] && [ "$(tail -c +9 "$C" | wc -c)" -eq 32 ]' "encrypt-prints: new 32-byte key generated"

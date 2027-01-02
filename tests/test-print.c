@@ -172,6 +172,16 @@ test_encryption (void)
          "keys: missing key gives a 'not available' error naming the key");
   g_clear_pointer (&dec, g_variant_unref);
 
+  /* the SetCredential= fallback of setup-fprintd.sh (print key helper failed) */
+  g_file_set_contents (credkey, "unavailable", -1, NULL);
+  g_clear_error (&e);
+  dec = validity_print_encrypt (g_variant_ref (tpl), "dev1", &e);
+  CHECK (dec != NULL && stat (keyfile, &st) == 0 && st.st_size == 32,
+         "keys: a fallback credential is ignored, the key file is used");
+  if (dec != NULL)
+    g_variant_unref (g_variant_ref_sink (dec));
+  dec = NULL;
+
   g_file_set_contents (keyfile, "short", 5, NULL);
   unlink (credkey);
   g_clear_error (&e);
